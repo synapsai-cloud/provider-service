@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from provider_service.providers.beam import app as beam_app
+from provider_service.providers.beta9 import app as beam_app
 
 
 def _ok():
@@ -34,7 +34,7 @@ def test_delete_named_deployment_stops_then_deletes_volume_and_app(monkeypatch):
         lambda app_id: deleted_apps.append(app_id) or order.append(("app", app_id)),
     )
     monkeypatch.setattr(
-        "provider_service.providers.beam.capacity.release_app_volumes",
+        "provider_service.providers.beta9.capacity.release_app_volumes",
         lambda name: deleted_volumes.append(name) or order.append(("volume", name)),
     )
 
@@ -71,7 +71,7 @@ def test_delete_named_deployment_continues_after_stop_fails(monkeypatch):
     monkeypatch.setattr(beam_app, "_app_ids_named", lambda name: ["app-1"])
     monkeypatch.setattr(beam_app, "_delete_beam_app", lambda app_id: order.append("app"))
     monkeypatch.setattr(
-        "provider_service.providers.beam.capacity.release_app_volumes",
+        "provider_service.providers.beta9.capacity.release_app_volumes",
         lambda name: order.append("volume"),
     )
 
@@ -92,7 +92,7 @@ def test_stop_inference_pod_releases_the_pool_after_a_burst_failure(monkeypatch)
     released: list[str] = []
     monkeypatch.setattr(beam_app, "_delete_named_deployment", delete_named)
     monkeypatch.setattr(
-        "provider_service.providers.beam.capacity.release_ondemand_pool",
+        "provider_service.providers.beta9.capacity.release_ondemand_pool",
         lambda model_id: released.append(model_id),
     )
 

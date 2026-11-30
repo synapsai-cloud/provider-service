@@ -3,17 +3,32 @@
 from __future__ import annotations
 
 import asyncio
+import shlex
 from typing import Any
 
-from provider_service.providers.beam import app as beam_app
+from provider_service.providers.beta9 import app as beam_app
 from provider_service.providers.schema import ApplicationLogs, InferenceRoute, InstanceHealth, ModelStatusSummary
 from provider_service.settings import (
     InferenceBackendError,
     beam_api_token,
     beam_target_concurrency,
 )
-from provider_service.inferx_client import normalize_commands
 from provider_service.url import build_url
+
+
+def normalize_commands(commands: str | list[str]) -> list[str]:
+    """Accept a shell string or argv list."""
+    if isinstance(commands, str):
+        tokens = shlex.split(commands)
+    elif isinstance(commands, list):
+        tokens = [str(item) for item in commands]
+    else:
+        raise InferenceBackendError("commands must be a string or a list of strings")
+    if len(tokens) == 0:
+        raise InferenceBackendError("commands must not be empty")
+    if any(token.strip() == "" for token in tokens):
+        raise InferenceBackendError("commands must not contain empty strings")
+    return tokens
 
 
 class _RouteBook:
@@ -62,8 +77,8 @@ class _RouteBook:
             self.burst_inflight = max(0, self.burst_inflight - 1)
 
 
-class BeamAdapter:
-    backend_name = "beam"
+class Beta9Adapter:
+    backend_name = "beta9"
 
     def __init__(self) -> None:
         self._urls: dict[str, str] = {}
@@ -134,7 +149,10 @@ class BeamAdapter:
         request_limit: int | None = None,
         port: int | None = None,
         readiness_path: str | None = None,
+        disk_gb: int | None = None,
+        by_availability: bool = False,
     ) -> dict[str, Any]:
+        del disk_gb, by_availability
         if not command:
             raise InferenceBackendError("command is required")
         if not str(image or "").strip():
@@ -206,7 +224,7 @@ class BeamAdapter:
         return InferenceRoute(url=url, role=role)
 
     def deployment_storage_gb(self, model_id: str) -> float:
-        from provider_service.providers.beam.capacity import burst_storage_gb
+        from provider_service.providers.beta9.capacity import burst_storage_gb
 
         return burst_storage_gb(model_id)
 
@@ -248,10 +266,12 @@ class BeamAdapter:
         vram_mb: int = 24000,
         mode: str = "create",
         request_limit: int | None = None,
+        disk_gb: int | None = None,
+        by_availability: bool = False,
     ) -> dict[str, Any]:
-        del mode
+        del mode, disk_gb, by_availability
         limit = beam_target_concurrency(request_limit=request_limit)
-        from provider_service.providers.beam.guest_gate import READY_PATH
+        from provider_service.providers.beta9.guest_gate import READY_PATH
 
         created = await asyncio.to_thread(
             beam_app.deploy_inference_pod,
@@ -319,9 +339,9 @@ def _probe_ready(url: str, *, model_id: str = "", untrusted: bool = False) -> tu
     """Ask the warm replica whether the model is loaded."""
     import httpx
 
-    from provider_service.providers.beam.guest_gate import edge_headers
+    from provider_service.providers.beta9.guest_gate import edge_headers
 
-    from provider_service.providers.beam.guest_gate import READY_PATH
+    from provider_service.providers.beta9.guest_gate import READY_PATH
 
     ready_url = build_url(url, READY_PATH if untrusted else "/model/ready")
     headers = {}

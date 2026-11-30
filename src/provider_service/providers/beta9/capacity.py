@@ -63,13 +63,13 @@ def function_name_for_app(app_name: str, function_name_from_app) -> str:
 
 
 def _gateway():
-    from provider_service.providers.beam.app import _gateway as gateway
+    from provider_service.providers.beta9.app import _gateway as gateway
 
     return gateway()
 
 
 def _error(message: str):
-    from provider_service.providers.beam.app import BeamBackendError
+    from provider_service.providers.beta9.app import BeamBackendError
 
     return BeamBackendError(message)
 
@@ -135,7 +135,9 @@ def ensure_ondemand_pool(
 
     offers = _matching_offers(gateway, gpu, gpu_count)
     if not offers:
-        raise _error(
+        from provider_service.settings import OutOfCapacityError
+
+        raise OutOfCapacityError(
             f"No on-demand {gpu} offer has {max(1, int(gpu_count or 1))} GPU(s). "
             "Check `beam pool offers`."
         )
@@ -159,7 +161,11 @@ def ensure_ondemand_pool(
         LaunchPoolCapacityRequest(pool=config, nodes=missing)
     )
     if not launched.ok:
-        raise _error(getattr(launched, "err_msg", None) or f"Failed to reserve Beam pool {name}")
+        message = str(getattr(launched, "err_msg", None) or f"Failed to reserve Beam pool {name}")
+        from provider_service.providers.capacity import raise_if_beam_capacity
+
+        raise_if_beam_capacity(message)
+        raise _error(message)
     if not _wait_until_ready(gateway, name, count):
         raise _error(f"Timed out waiting for on-demand pool {name} to become ready")
     return name
@@ -191,7 +197,7 @@ def burst_storage_gb(
 
     app_name = synapsai_app_name(model_id)
     if has_burst_deployment is None:
-        from provider_service.providers.beam.app import find_named_deployment
+        from provider_service.providers.beta9.app import find_named_deployment
 
         has_burst_deployment = find_named_deployment(app_name) is not None
     if not has_burst_deployment:
@@ -285,7 +291,7 @@ def release_app_volumes(app_name: str, volumes: list[Any] | None = None) -> None
     from beta9.channel import ServiceClient
     from beta9.clients.volume import DeleteVolumeRequest
 
-    from provider_service.providers.beam.app import _config_context, _require_beam
+    from provider_service.providers.beta9.app import _config_context, _require_beam
 
     names = volume_names_for_app(app_name, volumes if volumes is not None else _list_volumes())
     if not names:
@@ -314,7 +320,7 @@ def _list_volumes() -> list[Any]:
     from beta9.channel import ServiceClient
     from beta9.clients.volume import ListVolumesRequest
 
-    from provider_service.providers.beam.app import _config_context, _require_beam
+    from provider_service.providers.beta9.app import _config_context, _require_beam
 
     _require_beam()
     client = ServiceClient(config=_config_context())

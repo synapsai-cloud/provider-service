@@ -1,9 +1,7 @@
-"""Switch the inference control plane between InferX, Modal, Runpod, and Beam.
+"""Beam settings for the provider service.
 
-``INFERENCE_BACKEND`` must be set. It is one provider (``beam``) or a route list
-(``warm=runpod,burst=modal``). Callers that name a backend on the request do
-not use this value. Modal, Runpod, and Beam start the command and image the
-caller sends. InferX keeps its own function image.
+This process only runs Beam. InferX, Modal, and Runpod live in ``modules``.
+``INFERENCE_BACKEND`` must be ``beam``.
 """
 
 from __future__ import annotations
@@ -13,27 +11,23 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
-from provider_service.inferx_client import inferx_function_name
-from provider_service.providers.beam.gpus import BEAM_ONDEMAND_GPUS, BEAM_POD_GPUS
-from provider_service.providers.modal.gpus import MODAL_GPUS
-from provider_service.providers.runpod.gpus import RUNPOD_GPU_POOLS
+from provider_service.providers.beta9.gpus import BEAM_ONDEMAND_GPUS, BEAM_POD_GPUS
 
-INFERENCE_BACKENDS = ("inferx", "modal", "runpod", "beam")
-_V3_BACKENDS = frozenset({"modal", "runpod", "beam"})
-_BACKEND_LABELS = {
-    "inferx": "InferX",
-    "modal": "Modal",
-    "runpod": "Runpod",
-    "beam": "Beam",
-}
+INFERENCE_BACKENDS = ("beta9",)
+_V3_BACKENDS = frozenset({"beta9"})
+_BACKEND_LABELS = {"beta9": "beta9", "beam": "beta9"}
+_APP_PREFIX = "synapsai-"
+_MODEL_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 DEFAULT_LISTEN_PORT = 8000
-MODAL_APP_PREFIX = "synapsai-"
-MODAL_SERVER_NAME = "Inference"
 
 
 class InferenceBackendError(Exception):
     pass
+
+
+class OutOfCapacityError(InferenceBackendError):
+    """Beam cannot place this workload because it has no compute capacity."""
 
 
 def _first_nonempty(*values: str | None) -> str:
@@ -51,8 +45,7 @@ def inference_backend_setting() -> str:
     if raw == "":
         raise InferenceBackendError(
             "INFERENCE_BACKEND must be set to one provider "
-            "(inferx, modal, runpod, beam) or a route list "
-            "such as warm=runpod,burst=modal"
+            "(beta9)"
         )
     return raw
 
@@ -67,11 +60,13 @@ def resolve_inference_backend(name: str | None = None) -> str:
         resolved = str(name).strip().lower()
     else:
         resolved = inference_backend_setting().lower()
+    if resolved == "beam":
+        resolved = "beta9"
     if resolved not in INFERENCE_BACKENDS:
         allowed = ", ".join(INFERENCE_BACKENDS)
         raise InferenceBackendError(
             "INFERENCE_BACKEND must name one provider "
-            f"({allowed}) or a route list such as warm=runpod,burst=modal "
+            f"({allowed}) "
             f"(got {resolved!r})"
         )
     return resolved
@@ -98,9 +93,7 @@ def parse_backend_routes(raw: str | None = None) -> list[BackendRoute]:
 
     A single provider such as ``beam`` has no routes. Rules are comma,
     semicolon, or newline separated and evaluated in order.
-    ``min_workers>=1=runpod,min_workers=0=modal`` places warm models on Runpod
-    and scale-to-zero models on Modal. ``warm=runpod,burst=modal`` keeps one
-    model's always-on replicas on Runpod and its scale-out replicas on Modal.
+    A scaling rule names ``beam`` only. Other providers run in ``modules``.
     A scaling policy that matches no rule is an error.
     """
     if raw is None:
@@ -109,7 +102,7 @@ def parse_backend_routes(raw: str | None = None) -> list[BackendRoute]:
         text = str(raw or "").strip()
         if text.startswith("="):
             text = text[1:].strip()
-    if text == "" or text.lower() in INFERENCE_BACKENDS:
+    if text == "" or text.lower() in INFERENCE_BACKENDS or text.lower() == "beam":
         return []
     routes: list[BackendRoute] = []
     for part in re.split(r"[,;\n]+", text):
@@ -121,6 +114,8 @@ def parse_backend_routes(raw: str | None = None) -> list[BackendRoute]:
         role_match = _ROLE_ROUTE_RE.fullmatch(piece)
         if role_match is not None:
             backend = role_match.group(2).lower()
+            if backend == "beam":
+                backend = "beta9"
             _require_backend_name(backend, piece)
             routes.append(BackendRoute(op=role_match.group(1).lower(), value=0, backend=backend))
             continue
@@ -128,10 +123,11 @@ def parse_backend_routes(raw: str | None = None) -> list[BackendRoute]:
         if match is None:
             raise InferenceBackendError(
                 "INFERENCE_BACKEND is one provider, or rules like "
-                "min_workers>=1=runpod,min_workers=0=modal or "
-                f"warm=runpod,burst=modal (got {piece!r})"
+                f"min_workers>=1=beam (got {piece!r})"
             )
         backend = match.group(3).lower()
+        if backend == "beam":
+            backend = "beta9"
         _require_backend_name(backend, piece)
         routes.append(BackendRoute(op=match.group(1), value=int(match.group(2)), backend=backend))
     return routes
@@ -214,25 +210,32 @@ def backend_label(backend: Any = None) -> str:
     return _BACKEND_LABELS.get(name, name or "provider")
 
 
+def _sanitized_model_id(model_id: str) -> str:
+    name = str(model_id or "").strip()
+    if name == "":
+        raise InferenceBackendError("model_id is required")
+    if _MODEL_ID_RE.fullmatch(name):
+        return name
+    sanitized = re.sub(r"[^A-Za-z0-9._-]+", "-", name).strip("-._")
+    if sanitized == "" or not _MODEL_ID_RE.fullmatch(sanitized):
+        raise InferenceBackendError(f"model_id {model_id!r} cannot be used as an app name")
+    return sanitized
+
+
 def synapsai_app_name(model_id: str) -> str:
-    """Stable lowercase name shared by Modal apps and Runpod endpoints."""
-    raw = inferx_function_name(model_id).lower()
+    """Stable lowercase Beam app name for a SynapsAI model."""
+    raw = _sanitized_model_id(model_id).lower()
     cleaned = re.sub(r"[^a-z0-9.-]+", "-", raw).strip("-.")
     if cleaned == "":
         raise InferenceBackendError(f"model_id {model_id!r} cannot be used as an app name")
-    name = f"{MODAL_APP_PREFIX}{cleaned}"
+    name = f"{_APP_PREFIX}{cleaned}"
     return name[:63].strip("-.")
-
-
-def modal_app_name(model_id: str) -> str:
-    """Modal App name for a SynapsAI model. Stable and lowercase."""
-    return synapsai_app_name(model_id)
 
 
 def function_name_from_app(app_name: str) -> str:
     name = str(app_name or "").strip()
-    if name.startswith(MODAL_APP_PREFIX):
-        return name[len(MODAL_APP_PREFIX):]
+    if name.startswith(_APP_PREFIX):
+        return name[len(_APP_PREFIX):]
     return name
 
 
@@ -249,78 +252,6 @@ def cuda_visible_devices_value(gpu_count: int) -> str:
     return ",".join(str(index) for index in range(count))
 
 
-def modal_gpu(vram_mb: int, gpu_count: int = 1) -> str:
-    """Map a VRAM request onto a Modal GPU string (``L4``, ``H100:2``, ...).
-
-    ``vram_mb`` is the memory one GPU must provide. ``gpu_count`` greater than
-    1 uses Modal's ``TYPE:N`` form.
-    """
-    count = int(gpu_count or 1)
-    if count <= 0:
-        raise InferenceBackendError("gpu_count must be a positive integer")
-    override = _first_nonempty(os.getenv("MODAL_GPU"))
-    if override != "":
-        if count > 1 and ":" not in override:
-            return f"{override}:{count}"
-        return override
-    chosen = gpu_card("modal", vram_mb).name
-    if count > 1:
-        return f"{chosen}:{count}"
-    return chosen
-
-
-def modal_proxy_bearer() -> str:
-    """Proxy token Modal Servers expect as ``Authorization: Bearer id.secret``.
-
-    These are workspace proxy tokens, not the Modal SDK token pair.
-    https://modal.com/docs/guide/webhook-proxy-auth
-    """
-    token_id = _first_nonempty(os.getenv("MODAL_PROXY_TOKEN_ID"))
-    token_secret = _first_nonempty(os.getenv("MODAL_PROXY_TOKEN_SECRET"))
-    if token_id == "" or token_secret == "":
-        return ""
-    return f"{token_id}.{token_secret}"
-
-
-def modal_server_unauthenticated() -> bool:
-    raw = _first_nonempty(os.getenv("MODAL_SERVER_UNAUTHENTICATED"), "0")
-    return raw == "1"
-
-
-def modal_environment_name() -> str | None:
-    name = _first_nonempty(os.getenv("MODAL_ENVIRONMENT"))
-    return name or None
-
-
-def runpod_api_key() -> str:
-    return _first_nonempty(os.getenv("RUNPOD_API_KEY"))
-
-
-def runpod_api_base() -> str:
-    return _first_nonempty(os.getenv("RUNPOD_API_BASE"), "https://api.runpod.io").rstrip("/")
-
-
-def runpod_gpu_pool(
-    vram_mb: int,
-    gpu_count: int = 1,
-    *,
-    by_availability: bool = False,
-) -> tuple[str, int]:
-    """Map a VRAM request onto a Runpod serverless pool id and GPU count.
-
-    ``by_availability`` keeps only pools with US secure-cloud serverless
-    capacity for ``gpu_count``. The cheapest pool that still covers
-    ``vram_mb`` is the one returned.
-    """
-    count = int(gpu_count or 1)
-    if count <= 0:
-        raise InferenceBackendError("gpu_count must be a positive integer")
-    override = _first_nonempty(os.getenv("RUNPOD_GPU_POOL"))
-    if override != "":
-        return override, count
-    return gpu_card("runpod", vram_mb, by_availability=by_availability, gpu_count=count).name, count
-
-
 @dataclass(frozen=True)
 class GpuCard:
     """One provider GPU. ``usd_per_hour`` is the provider list price for a single card."""
@@ -330,33 +261,29 @@ class GpuCard:
     usd_per_hour: float
 
 
-def gpu_catalog(
-    backend: str,
-    *,
-    warm: bool = False,
-    by_availability: bool = False,
-    gpu_count: int = 1,
-) -> tuple:
-    """Card rows for ``backend``. Burst pods are the default. ``warm`` is Beam's reserved list.
+def gpu_catalog(backend: str, *, warm: bool = False, gpu_count: int = 1) -> tuple:
+    """Beam card rows. Burst pods are the default. ``warm`` is the reserved list.
 
-    ``by_availability`` applies to Runpod. It replaces the static pool list
-    with the pools that have US serverless capacity for ``gpu_count``.
+    A custom control plane replaces both lists with the GPUs on its workers.
+    ``gpu_count`` drops a card that does not have that many copies on one worker.
     """
     name = str(backend or "").strip().lower()
     if name == "beam":
-        return BEAM_ONDEMAND_GPUS if warm else BEAM_POD_GPUS
-    if name == "modal":
-        return MODAL_GPUS
-    if name == "runpod":
-        if by_availability:
-            from provider_service.providers.runpod.catalog import pools_in_stock
+        name = "beta9"
+    if name != "beta9":
+        raise InferenceBackendError(
+            f"{name} is not served here. This process only prices Beam GPUs."
+        )
+    from provider_service.providers.beta9.inventory import worker_gpu_rows
 
-            return pools_in_stock(gpu_count)
-        return RUNPOD_GPU_POOLS
-    raise InferenceBackendError(
-        f"{name} has no GPU card prices. "
-        "Hourly inference price is the full card on beam, modal, or runpod."
-    )
+    live = worker_gpu_rows()
+    catalog = live if live is not None else (BEAM_ONDEMAND_GPUS if warm else BEAM_POD_GPUS)
+    return _cards_for_count(catalog, gpu_count)
+
+
+def _cards_for_count(catalog: tuple, gpu_count: int) -> tuple:
+    count = max(1, int(gpu_count or 1))
+    return tuple(row for row in catalog if len(row) < 4 or int(row[3]) >= count)
 
 
 def _card_price(row: tuple) -> float:
@@ -380,31 +307,19 @@ def _fit_card(catalog: tuple, needed_mb: int, *, backend: str) -> tuple:
     return fitting[0]
 
 
-def gpu_card(
-    backend: str,
-    vram_mb: int,
-    *,
-    warm: bool = False,
-    by_availability: bool = False,
-    gpu_count: int = 1,
-) -> GpuCard:
-    """Smallest priced card on ``backend`` that covers ``vram_mb`` for one GPU.
+def gpu_card(backend: str, vram_mb: int, *, warm: bool = False, gpu_count: int = 1) -> GpuCard:
+    """Smallest priced Beam card that covers ``vram_mb`` for one GPU.
 
     Same-VRAM ties take the cheaper list price. Nothing is clamped onto a
     smaller card: the caller splits the model across ``gpu_count``.
-    ``by_availability`` limits Runpod to pools with live US serverless capacity.
     """
     name = str(backend or "").strip().lower()
     needed = int(vram_mb or 0)
     if needed <= 0:
         raise InferenceBackendError("vram_mb must be a positive integer")
-    catalog = gpu_catalog(name, warm=warm, by_availability=by_availability, gpu_count=gpu_count)
+    catalog = gpu_catalog(name, warm=warm, gpu_count=gpu_count)
     if not catalog:
-        raise InferenceBackendError(
-            "Runpod has no serverless GPU pool with capacity in the US right now."
-            if name == "runpod"
-            else f"{name} has no GPU cards."
-        )
+        raise InferenceBackendError(f"{name} has no GPU cards.")
     row = _fit_card(catalog, needed, backend=name)
     return GpuCard(name=row[1], vram_mb=row[0], usd_per_hour=_card_price(row))
 
@@ -418,63 +333,98 @@ class GpuPlan:
     card: GpuCard
 
 
-def plan_gpus(
-    total_vram_mb: int,
-    backend: str,
-    *,
-    warm: bool = False,
-    by_availability: bool = False,
-) -> GpuPlan:
-    """Pick ``gpu_count`` so each GPU's share fits a card on ``backend``.
+# Tensor-parallel counts. Eight is not a price option: it is used only when
+# four of the largest card still cannot hold the model.
+_PLAN_GPU_COUNTS = (1, 2, 4, 8)
+_PLAN_GPU_LIMIT = 8
 
-    One GPU when a card covers the total. Otherwise the count is the smallest
-    split whose per-GPU share fits the largest card, and that share selects
-    the cheapest fitting card. ``by_availability`` limits Runpod to pools
-    with live US serverless capacity at that GPU count.
+
+def plan_gpus(total_vram_mb: int, backend: str, *, warm: bool = False) -> GpuPlan:
+    """Pick the cheapest 1, 2, or 4 GPU config that fits ``total_vram_mb``.
+
+    Each count takes the smallest card whose memory covers that GPU's share
+    of the total. The config with the lowest list price (card rate times
+    count) wins. Same price keeps fewer GPUs. Eight GPUs are used only when
+    four of the largest card still cannot hold the model.
     """
     name = str(backend or "").strip().lower()
     total = int(total_vram_mb or 0)
     if total <= 0:
         raise InferenceBackendError("vram_mb must be a positive integer")
-    live = by_availability and name == "runpod"
-    count = 1
-    saw_cards = False
-    largest_seen = 0
-    largest_name = ""
-    while count <= 64:
-        catalog = gpu_catalog(name, warm=warm, by_availability=live, gpu_count=count)
+    candidates: list[tuple[float, int, int, tuple]] = []
+    saw_catalog = False
+    four_of_upper_fits = False
+    for count in _PLAN_GPU_COUNTS:
+        if count > _PLAN_GPU_LIMIT:
+            continue
+        catalog = gpu_catalog(name, warm=warm, gpu_count=count)
         if not catalog:
-            break
-        saw_cards = True
-        biggest = max(catalog, key=lambda row: row[0])
-        if biggest[0] > largest_seen:
-            largest_seen = biggest[0]
-            largest_name = biggest[1]
+            continue
+        saw_catalog = True
+        largest = max(row[0] for row in catalog)
         per_gpu = (total + count - 1) // count
-        if per_gpu <= biggest[0]:
-            row = _fit_card(catalog, per_gpu, backend=name)
-            return GpuPlan(
-                gpu_count=count,
-                vram_mb=per_gpu,
-                card=GpuCard(name=row[1], vram_mb=row[0], usd_per_hour=_card_price(row)),
-            )
-        count += 1
-    if live and not saw_cards:
+        fits = per_gpu <= largest
+        if count == 4 and fits:
+            four_of_upper_fits = True
+        if count == 8 and four_of_upper_fits:
+            break
+        if not fits:
+            continue
+        row = _fit_card(catalog, per_gpu, backend=name)
+        candidates.append((_card_price(row) * count, count, per_gpu, row))
+    if not saw_catalog:
+        raise InferenceBackendError(f"{name} has no GPU cards.")
+    if not candidates:
         raise InferenceBackendError(
-            "Runpod has no serverless GPU pool with capacity in the US right now."
+            f"{name} cannot cover {total // 1024} GB even split across {_PLAN_GPU_LIMIT} GPUs."
         )
-    if live and largest_seen:
-        raise InferenceBackendError(
-            f"Runpod GPUs with capacity cover up to {largest_seen // 1024} GB each ({largest_name}). "
-            "Split the model across gpu_count instead of requesting more VRAM on one GPU."
-        )
-    raise InferenceBackendError(
-        f"{name} cannot cover {total // 1024} GB even split across 64 GPUs."
+    _price, count, per_gpu, row = min(candidates, key=lambda item: (item[0], item[1]))
+    return GpuPlan(
+        gpu_count=count,
+        vram_mb=per_gpu,
+        card=GpuCard(name=row[1], vram_mb=row[0], usd_per_hour=_card_price(row)),
     )
 
 
 def beam_api_token() -> str:
-    return _first_nonempty(os.getenv("BEAM_TOKEN"))
+    return _first_nonempty(os.getenv("BETA9_TOKEN"), os.getenv("BEAM_TOKEN"))
+
+
+def beta9_control_plane() -> tuple[str, int, str] | None:
+    """Gateway for this install, or None to keep the SDK's public default.
+
+    Set ``BETA9_GATEWAY_HOST`` (``GATEWAY_HOST`` is the same value). Port
+    defaults to 1993, or 443 for a ``*.beam.cloud`` host. ``BETA9_API_URL``
+    is the control plane's HTTP API; when it is omitted the API host and
+    port are ``BETA9_API_HOST`` / ``BETA9_API_PORT``, then the gateway itself.
+    """
+    host = _first_nonempty(os.getenv("BETA9_GATEWAY_HOST"), os.getenv("GATEWAY_HOST"))
+    if host == "":
+        return None
+    api_url = _first_nonempty(os.getenv("BETA9_API_URL")).rstrip("/")
+    port_raw = _first_nonempty(os.getenv("BETA9_GATEWAY_PORT"), os.getenv("GATEWAY_PORT"))
+    if port_raw == "":
+        port = 443 if host.endswith("beam.cloud") or api_url.startswith("https://") else 1993
+    else:
+        try:
+            port = int(port_raw)
+        except ValueError as exc:
+            raise InferenceBackendError("BETA9_GATEWAY_PORT must be an integer") from exc
+        if port <= 0:
+            raise InferenceBackendError("BETA9_GATEWAY_PORT must be a positive integer")
+    if api_url == "":
+        api_host = _first_nonempty(os.getenv("BETA9_API_HOST"), os.getenv("API_HOST"), host)
+        api_port_raw = _first_nonempty(os.getenv("BETA9_API_PORT"), os.getenv("API_PORT"))
+        if api_port_raw == "":
+            api_port = port
+        else:
+            try:
+                api_port = int(api_port_raw)
+            except ValueError as exc:
+                raise InferenceBackendError("BETA9_API_PORT must be an integer") from exc
+        scheme = "https" if api_port == 443 else "http"
+        api_url = f"{scheme}://{api_host}:{api_port}"
+    return host, port, api_url
 
 
 def beam_server_unauthenticated() -> bool:
@@ -509,16 +459,7 @@ def beam_gpu(vram_mb: int, gpu_count: int = 1) -> str:
     override = _first_nonempty(os.getenv("BEAM_GPU"))
     if override != "":
         return override
-    needed = int(vram_mb or 0)
-    if needed <= 0:
-        raise InferenceBackendError("vram_mb must be a positive integer")
-    for limit, name, *_rest in BEAM_POD_GPUS:
-        if needed <= limit:
-            return name
-    raise InferenceBackendError(
-        "Beam serverless GPUs cover up to 80 GB each (H100). "
-        "Split the model across gpu_count instead of requesting more VRAM on one GPU."
-    )
+    return gpu_card("beta9", vram_mb, warm=False, gpu_count=count).name
 
 
 def beam_ondemand_gpu(vram_mb: int, gpu_count: int = 1) -> str:
@@ -533,7 +474,7 @@ def beam_ondemand_gpu(vram_mb: int, gpu_count: int = 1) -> str:
     override = _first_nonempty(os.getenv("BEAM_ONDEMAND_GPU"))
     if override != "":
         return override
-    return gpu_card("beam", vram_mb, warm=True).name
+    return gpu_card("beam", vram_mb, warm=True, gpu_count=count).name
 
 
 def beam_pod_cpu() -> float:
@@ -602,41 +543,6 @@ def beam_target_concurrency(
     if raw == "":
         return DEFAULT_REQUEST_LIMIT
     return _positive_limit(raw, "BEAM_TARGET_CONCURRENCY")
-
-
-def runpod_target_concurrency(
-    scale_up_threshold: float | None = None,
-    *,
-    request_limit: int | None = None,
-) -> int:
-    """In-flight requests per worker before Runpod adds another worker.
-
-    A caller-supplied ``request_limit`` wins. Otherwise ``RUNPOD_TARGET_CONCURRENCY``
-    overrides the default of 16.
-    """
-    del scale_up_threshold
-    if request_limit is not None:
-        return _positive_limit(request_limit, "request_limit")
-    from provider_service.limits import DEFAULT_REQUEST_LIMIT
-
-    raw = _first_nonempty(os.getenv("RUNPOD_TARGET_CONCURRENCY"))
-    if raw == "":
-        return DEFAULT_REQUEST_LIMIT
-    return _positive_limit(raw, "RUNPOD_TARGET_CONCURRENCY")
-
-
-def provider_from_url(url: str | None) -> str:
-    """Infer which provider should authenticate a request from its host."""
-    from urllib.parse import urlparse
-
-    host = (urlparse(str(url or "")).hostname or "").lower()
-    if host.endswith("modal.run") or ".modal." in host:
-        return "modal"
-    if "runpod.ai" in host or host.endswith("runpod.io"):
-        return "runpod"
-    if host.endswith("beam.cloud") or ".beam.cloud" in host:
-        return "beam"
-    return "inferx"
 
 
 def registry_credentials() -> tuple[str, str]:

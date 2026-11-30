@@ -95,20 +95,15 @@ def function_key(name: str | None) -> str:
 def model_function_keys(model_id: str) -> set[str]:
     """Every name a provider pod row may use for this model.
 
-    Modal, Runpod, and Beam publish a sanitized app name. Long model ids are
-    truncated to fit that name, so the pod function is not always ``model_id``.
+    Beam publishes a sanitized app name. Long model ids are truncated to fit
+    that name, so the pod function is not always ``model_id``.
     """
     from provider_service.settings import function_name_from_app, synapsai_app_name
-    from provider_service.inferx_client import inferx_function_name
 
     raw = str(model_id or "").strip()
     if raw == "":
         return set()
     keys = {raw}
-    try:
-        keys.add(inferx_function_name(raw))
-    except Exception:
-        pass
     try:
         keys.add(function_name_from_app(synapsai_app_name(raw)))
     except Exception:
@@ -152,7 +147,7 @@ def status_from_instance_statuses(statuses: list[str]) -> tuple[str, int]:
     if any(status == INSTANCE_STATUS_FAILED for status in normalized):
         return "failed", 0
     if any(status == INSTANCE_STATUS_BUILDING for status in normalized):
-        return "building", 0
+        return "deploying", 0
     return "sleeping", 0
 
 
@@ -188,21 +183,9 @@ def summarize_provider_instances(
     backend_name = str(getattr(backend, "backend_name", "") or "").strip().lower()
     if not backend_name and pods:
         backend_name = str(pods[0].get("backend") or "").strip().lower()
-    if backend_name == "beam":
-        from provider_service.providers.beam.app import summarize_pod_instances
+    from provider_service.providers.beta9.app import summarize_pod_instances
 
-        return summarize_pod_instances(pods, min_instances=min_instances)
-    if backend_name == "modal":
-        from provider_service.providers.modal.app import summarize_server_instances
-
-        return summarize_server_instances(pods, min_instances=min_instances)
-    if backend_name == "runpod":
-        from provider_service.providers.runpod.app import summarize_endpoint_instances
-
-        return summarize_endpoint_instances(pods, min_instances=min_instances)
-    from provider_service.providers.inferx.app import summarize_pod_instances as summarize_inferx
-
-    return summarize_inferx(pods, min_instances=min_instances)
+    return summarize_pod_instances(pods, min_instances=min_instances)
 
 
 def collect_model_summaries(
