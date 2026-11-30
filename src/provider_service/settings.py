@@ -11,11 +11,11 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
-from provider_service.providers.beam.gpus import BEAM_ONDEMAND_GPUS, BEAM_POD_GPUS
+from provider_service.providers.beta9.gpus import BEAM_ONDEMAND_GPUS, BEAM_POD_GPUS
 
-INFERENCE_BACKENDS = ("beam",)
-_V3_BACKENDS = frozenset({"beam"})
-_BACKEND_LABELS = {"beam": "Beam"}
+INFERENCE_BACKENDS = ("beta9",)
+_V3_BACKENDS = frozenset({"beta9"})
+_BACKEND_LABELS = {"beta9": "beta9", "beam": "beta9"}
 _APP_PREFIX = "synapsai-"
 _MODEL_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
@@ -45,7 +45,7 @@ def inference_backend_setting() -> str:
     if raw == "":
         raise InferenceBackendError(
             "INFERENCE_BACKEND must be set to one provider "
-            "(beam)"
+            "(beta9)"
         )
     return raw
 
@@ -60,6 +60,8 @@ def resolve_inference_backend(name: str | None = None) -> str:
         resolved = str(name).strip().lower()
     else:
         resolved = inference_backend_setting().lower()
+    if resolved == "beam":
+        resolved = "beta9"
     if resolved not in INFERENCE_BACKENDS:
         allowed = ", ".join(INFERENCE_BACKENDS)
         raise InferenceBackendError(
@@ -100,7 +102,7 @@ def parse_backend_routes(raw: str | None = None) -> list[BackendRoute]:
         text = str(raw or "").strip()
         if text.startswith("="):
             text = text[1:].strip()
-    if text == "" or text.lower() in INFERENCE_BACKENDS:
+    if text == "" or text.lower() in INFERENCE_BACKENDS or text.lower() == "beam":
         return []
     routes: list[BackendRoute] = []
     for part in re.split(r"[,;\n]+", text):
@@ -112,6 +114,8 @@ def parse_backend_routes(raw: str | None = None) -> list[BackendRoute]:
         role_match = _ROLE_ROUTE_RE.fullmatch(piece)
         if role_match is not None:
             backend = role_match.group(2).lower()
+            if backend == "beam":
+                backend = "beta9"
             _require_backend_name(backend, piece)
             routes.append(BackendRoute(op=role_match.group(1).lower(), value=0, backend=backend))
             continue
@@ -122,6 +126,8 @@ def parse_backend_routes(raw: str | None = None) -> list[BackendRoute]:
                 f"min_workers>=1=beam (got {piece!r})"
             )
         backend = match.group(3).lower()
+        if backend == "beam":
+            backend = "beta9"
         _require_backend_name(backend, piece)
         routes.append(BackendRoute(op=match.group(1), value=int(match.group(2)), backend=backend))
     return routes
@@ -255,14 +261,29 @@ class GpuCard:
     usd_per_hour: float
 
 
-def gpu_catalog(backend: str, *, warm: bool = False) -> tuple:
-    """Beam card rows. Burst pods are the default. ``warm`` is the reserved list."""
+def gpu_catalog(backend: str, *, warm: bool = False, gpu_count: int = 1) -> tuple:
+    """Beam card rows. Burst pods are the default. ``warm`` is the reserved list.
+
+    A custom control plane replaces both lists with the GPUs on its workers.
+    ``gpu_count`` drops a card that does not have that many copies on one worker.
+    """
     name = str(backend or "").strip().lower()
-    if name != "beam":
+    if name == "beam":
+        name = "beta9"
+    if name != "beta9":
         raise InferenceBackendError(
             f"{name} is not served here. This process only prices Beam GPUs."
         )
-    return BEAM_ONDEMAND_GPUS if warm else BEAM_POD_GPUS
+    from provider_service.providers.beta9.inventory import worker_gpu_rows
+
+    live = worker_gpu_rows()
+    catalog = live if live is not None else (BEAM_ONDEMAND_GPUS if warm else BEAM_POD_GPUS)
+    return _cards_for_count(catalog, gpu_count)
+
+
+def _cards_for_count(catalog: tuple, gpu_count: int) -> tuple:
+    count = max(1, int(gpu_count or 1))
+    return tuple(row for row in catalog if len(row) < 4 or int(row[3]) >= count)
 
 
 def _card_price(row: tuple) -> float:
@@ -286,7 +307,7 @@ def _fit_card(catalog: tuple, needed_mb: int, *, backend: str) -> tuple:
     return fitting[0]
 
 
-def gpu_card(backend: str, vram_mb: int, *, warm: bool = False) -> GpuCard:
+def gpu_card(backend: str, vram_mb: int, *, warm: bool = False, gpu_count: int = 1) -> GpuCard:
     """Smallest priced Beam card that covers ``vram_mb`` for one GPU.
 
     Same-VRAM ties take the cheaper list price. Nothing is clamped onto a
@@ -296,7 +317,7 @@ def gpu_card(backend: str, vram_mb: int, *, warm: bool = False) -> GpuCard:
     needed = int(vram_mb or 0)
     if needed <= 0:
         raise InferenceBackendError("vram_mb must be a positive integer")
-    catalog = gpu_catalog(name, warm=warm)
+    catalog = gpu_catalog(name, warm=warm, gpu_count=gpu_count)
     if not catalog:
         raise InferenceBackendError(f"{name} has no GPU cards.")
     row = _fit_card(catalog, needed, backend=name)
@@ -312,37 +333,98 @@ class GpuPlan:
     card: GpuCard
 
 
-def plan_gpus(total_vram_mb: int, backend: str, *, warm: bool = False) -> GpuPlan:
-    """Pick ``gpu_count`` so each GPU's share fits a Beam card.
+# Tensor-parallel counts. Eight is not a price option: it is used only when
+# four of the largest card still cannot hold the model.
+_PLAN_GPU_COUNTS = (1, 2, 4, 8)
+_PLAN_GPU_LIMIT = 8
 
-    One GPU when a card covers the total. Otherwise the count is the smallest
-    split whose per-GPU share fits the largest card, and that share selects
-    the cheapest fitting card.
+
+def plan_gpus(total_vram_mb: int, backend: str, *, warm: bool = False) -> GpuPlan:
+    """Pick the cheapest 1, 2, or 4 GPU config that fits ``total_vram_mb``.
+
+    Each count takes the smallest card whose memory covers that GPU's share
+    of the total. The config with the lowest list price (card rate times
+    count) wins. Same price keeps fewer GPUs. Eight GPUs are used only when
+    four of the largest card still cannot hold the model.
     """
     name = str(backend or "").strip().lower()
     total = int(total_vram_mb or 0)
     if total <= 0:
         raise InferenceBackendError("vram_mb must be a positive integer")
-    catalog = gpu_catalog(name, warm=warm)
-    largest = max(row[0] for row in catalog)
-    count = 1
-    while count <= 64:
+    candidates: list[tuple[float, int, int, tuple]] = []
+    saw_catalog = False
+    four_of_upper_fits = False
+    for count in _PLAN_GPU_COUNTS:
+        if count > _PLAN_GPU_LIMIT:
+            continue
+        catalog = gpu_catalog(name, warm=warm, gpu_count=count)
+        if not catalog:
+            continue
+        saw_catalog = True
+        largest = max(row[0] for row in catalog)
         per_gpu = (total + count - 1) // count
-        if per_gpu <= largest:
-            row = _fit_card(catalog, per_gpu, backend=name)
-            return GpuPlan(
-                gpu_count=count,
-                vram_mb=per_gpu,
-                card=GpuCard(name=row[1], vram_mb=row[0], usd_per_hour=_card_price(row)),
-            )
-        count += 1
-    raise InferenceBackendError(
-        f"{name} cannot cover {total // 1024} GB even split across 64 GPUs."
+        fits = per_gpu <= largest
+        if count == 4 and fits:
+            four_of_upper_fits = True
+        if count == 8 and four_of_upper_fits:
+            break
+        if not fits:
+            continue
+        row = _fit_card(catalog, per_gpu, backend=name)
+        candidates.append((_card_price(row) * count, count, per_gpu, row))
+    if not saw_catalog:
+        raise InferenceBackendError(f"{name} has no GPU cards.")
+    if not candidates:
+        raise InferenceBackendError(
+            f"{name} cannot cover {total // 1024} GB even split across {_PLAN_GPU_LIMIT} GPUs."
+        )
+    _price, count, per_gpu, row = min(candidates, key=lambda item: (item[0], item[1]))
+    return GpuPlan(
+        gpu_count=count,
+        vram_mb=per_gpu,
+        card=GpuCard(name=row[1], vram_mb=row[0], usd_per_hour=_card_price(row)),
     )
 
 
 def beam_api_token() -> str:
-    return _first_nonempty(os.getenv("BEAM_TOKEN"))
+    return _first_nonempty(os.getenv("BETA9_TOKEN"), os.getenv("BEAM_TOKEN"))
+
+
+def beta9_control_plane() -> tuple[str, int, str] | None:
+    """Gateway for this install, or None to keep the SDK's public default.
+
+    Set ``BETA9_GATEWAY_HOST`` (``GATEWAY_HOST`` is the same value). Port
+    defaults to 1993, or 443 for a ``*.beam.cloud`` host. ``BETA9_API_URL``
+    is the control plane's HTTP API; when it is omitted the API host and
+    port are ``BETA9_API_HOST`` / ``BETA9_API_PORT``, then the gateway itself.
+    """
+    host = _first_nonempty(os.getenv("BETA9_GATEWAY_HOST"), os.getenv("GATEWAY_HOST"))
+    if host == "":
+        return None
+    api_url = _first_nonempty(os.getenv("BETA9_API_URL")).rstrip("/")
+    port_raw = _first_nonempty(os.getenv("BETA9_GATEWAY_PORT"), os.getenv("GATEWAY_PORT"))
+    if port_raw == "":
+        port = 443 if host.endswith("beam.cloud") or api_url.startswith("https://") else 1993
+    else:
+        try:
+            port = int(port_raw)
+        except ValueError as exc:
+            raise InferenceBackendError("BETA9_GATEWAY_PORT must be an integer") from exc
+        if port <= 0:
+            raise InferenceBackendError("BETA9_GATEWAY_PORT must be a positive integer")
+    if api_url == "":
+        api_host = _first_nonempty(os.getenv("BETA9_API_HOST"), os.getenv("API_HOST"), host)
+        api_port_raw = _first_nonempty(os.getenv("BETA9_API_PORT"), os.getenv("API_PORT"))
+        if api_port_raw == "":
+            api_port = port
+        else:
+            try:
+                api_port = int(api_port_raw)
+            except ValueError as exc:
+                raise InferenceBackendError("BETA9_API_PORT must be an integer") from exc
+        scheme = "https" if api_port == 443 else "http"
+        api_url = f"{scheme}://{api_host}:{api_port}"
+    return host, port, api_url
 
 
 def beam_server_unauthenticated() -> bool:
@@ -377,16 +459,7 @@ def beam_gpu(vram_mb: int, gpu_count: int = 1) -> str:
     override = _first_nonempty(os.getenv("BEAM_GPU"))
     if override != "":
         return override
-    needed = int(vram_mb or 0)
-    if needed <= 0:
-        raise InferenceBackendError("vram_mb must be a positive integer")
-    for limit, name, *_rest in BEAM_POD_GPUS:
-        if needed <= limit:
-            return name
-    raise InferenceBackendError(
-        "Beam serverless GPUs cover up to 80 GB each (H100). "
-        "Split the model across gpu_count instead of requesting more VRAM on one GPU."
-    )
+    return gpu_card("beta9", vram_mb, warm=False, gpu_count=count).name
 
 
 def beam_ondemand_gpu(vram_mb: int, gpu_count: int = 1) -> str:
@@ -401,7 +474,7 @@ def beam_ondemand_gpu(vram_mb: int, gpu_count: int = 1) -> str:
     override = _first_nonempty(os.getenv("BEAM_ONDEMAND_GPU"))
     if override != "":
         return override
-    return gpu_card("beam", vram_mb, warm=True).name
+    return gpu_card("beam", vram_mb, warm=True, gpu_count=count).name
 
 
 def beam_pod_cpu() -> float:

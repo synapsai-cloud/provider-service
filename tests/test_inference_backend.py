@@ -1,6 +1,6 @@
 import asyncio
 
-from provider_service.providers.beam.adapter import BeamAdapter
+from provider_service.providers.beta9.adapter import Beta9Adapter
 from provider_service.settings import (
     InferenceBackendError,
     beam_checkpoint_enabled,
@@ -25,7 +25,7 @@ def test_backend_must_be_set(monkeypatch):
     except InferenceBackendError:
         pass
     monkeypatch.setenv("INFERENCE_BACKEND", "beam")
-    assert resolve_inference_backend() == "beam"
+    assert resolve_inference_backend() == "beta9"
 
 
 def test_backend_rejects_unknown_name():
@@ -103,10 +103,10 @@ def test_beam_adapter_starts_the_callers_command(monkeypatch):
         }
 
     monkeypatch.setattr(
-        "provider_service.providers.beam.app.deploy_inference_pod",
+        "provider_service.providers.beta9.app.deploy_inference_pod",
         _deploy,
     )
-    adapter = BeamAdapter()
+    adapter = Beta9Adapter()
 
     async def _run():
         result = await adapter.deploy_model(
@@ -138,10 +138,10 @@ def test_custom_image_deploy_sets_checkpoint_readiness(monkeypatch):
         }
 
     monkeypatch.setattr(
-        "provider_service.providers.beam.app.deploy_inference_pod",
+        "provider_service.providers.beta9.app.deploy_inference_pod",
         _deploy,
     )
-    adapter = BeamAdapter()
+    adapter = Beta9Adapter()
 
     async def _run():
         await adapter.deploy_custom_function(
@@ -154,3 +154,63 @@ def test_custom_image_deploy_sets_checkpoint_readiness(monkeypatch):
     assert captured["untrusted"] is True
     assert captured["readiness_path"] == "/system/ready"
     assert captured["command"] == ["python", "server.py"]
+
+
+def test_control_plane_is_public_until_a_gateway_is_set(monkeypatch):
+    from provider_service.settings import beta9_control_plane
+
+    for name in (
+        "BETA9_GATEWAY_HOST",
+        "GATEWAY_HOST",
+        "BETA9_GATEWAY_PORT",
+        "GATEWAY_PORT",
+        "BETA9_API_URL",
+        "BETA9_API_HOST",
+        "API_HOST",
+        "BETA9_API_PORT",
+        "API_PORT",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    assert beta9_control_plane() is None
+
+
+def test_control_plane_uses_the_configured_gateway(monkeypatch):
+    from provider_service.settings import beta9_control_plane
+
+    monkeypatch.setenv("BETA9_GATEWAY_HOST", "cp.client.internal")
+    monkeypatch.setenv("BETA9_GATEWAY_PORT", "1993")
+    monkeypatch.setenv("BETA9_API_URL", "http://cp.client.internal:1994")
+    assert beta9_control_plane() == (
+        "cp.client.internal",
+        1993,
+        "http://cp.client.internal:1994",
+    )
+
+
+def test_worker_inventory_is_vram_and_max_on_one_worker():
+    from provider_service.providers.beta9.inventory import rows_from_payload
+
+    rows = rows_from_payload(
+        {
+            "gpus": [
+                {"gpu": "A6000", "vram_mb": 48 * 1024, "max_count": 2},
+                {"gpu": "T4", "vram_mb": 0, "max_count": 8},
+            ]
+        }
+    )
+    assert rows == ((48 * 1024, "A6000", 0.54, 2),)
+
+
+def test_custom_catalog_stops_at_one_workers_gpu_count(monkeypatch):
+    from provider_service.settings import InferenceBackendError, gpu_card
+
+    monkeypatch.setattr(
+        "provider_service.providers.beta9.inventory.worker_gpu_rows",
+        lambda: ((48 * 1024, "A6000", 0.54, 2),),
+    )
+    assert gpu_card("beta9", 40 * 1024, gpu_count=2).name == "A6000"
+    try:
+        gpu_card("beta9", 40 * 1024, gpu_count=4)
+    except InferenceBackendError:
+        return
+    raise AssertionError("expected InferenceBackendError")

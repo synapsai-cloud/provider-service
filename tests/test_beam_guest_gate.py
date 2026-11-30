@@ -3,7 +3,7 @@
 import socket
 import threading
 
-from provider_service.providers.beam.guest_gate import (
+from provider_service.providers.beta9.guest_gate import (
     EDGE_HEADER,
     READY_PATH,
     _serve,

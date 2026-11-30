@@ -4,8 +4,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from provider_service.providers.beam.adapter import _RouteBook
-from provider_service.providers.beam.capacity import (
+from provider_service.providers.beta9.adapter import _RouteBook
+from provider_service.providers.beta9.capacity import (
     burst_storage_gb,
     function_name_for_app,
     split_capacity,
@@ -92,7 +92,7 @@ def test_route_book_fills_the_warm_replica_before_burst():
 
 
 def test_beam_list_pod_instances_standardizes_status_and_warm_flag(monkeypatch):
-    from provider_service.providers.beam import app as beam_app
+    from provider_service.providers.beta9 import app as beam_app
 
     deployments = [
         SimpleNamespace(id="dep-warm", stub_id="stub-warm", name="synapsai-qwen-warm"),
@@ -129,7 +129,7 @@ def test_beam_list_pod_instances_standardizes_status_and_warm_flag(monkeypatch):
     assert by_id["c-warm"]["state"] == "Running"
     assert by_id["c-warm"]["status"] == "ready"
     assert by_id["c-warm"]["warm"] is True
-    assert by_id["c-warm"]["backend"] == "beam"
+    assert by_id["c-warm"]["backend"] == "beta9"
     assert by_id["c-warm"]["funcname"] == "qwen"
 
     assert by_id["c-burst-pending"]["state"] == "Restoring"

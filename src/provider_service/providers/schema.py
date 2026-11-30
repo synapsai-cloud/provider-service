@@ -147,7 +147,7 @@ def status_from_instance_statuses(statuses: list[str]) -> tuple[str, int]:
     if any(status == INSTANCE_STATUS_FAILED for status in normalized):
         return "failed", 0
     if any(status == INSTANCE_STATUS_BUILDING for status in normalized):
-        return "building", 0
+        return "deploying", 0
     return "sleeping", 0
 
 
@@ -183,7 +183,7 @@ def summarize_provider_instances(
     backend_name = str(getattr(backend, "backend_name", "") or "").strip().lower()
     if not backend_name and pods:
         backend_name = str(pods[0].get("backend") or "").strip().lower()
-    from provider_service.providers.beam.app import summarize_pod_instances
+    from provider_service.providers.beta9.app import summarize_pod_instances
 
     return summarize_pod_instances(pods, min_instances=min_instances)
 

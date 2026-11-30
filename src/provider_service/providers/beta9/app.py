@@ -88,27 +88,43 @@ class BeamBackendError(InferenceBackendError):
 
 
 def _require_beam() -> None:
-    import beam  # noqa: F401 — configures beta9 settings for Beam Cloud
+    import beam  # noqa: F401 — configures beta9 settings for the public control plane
 
 
 def _config_context():
     from beta9.abstractions.base import set_channel
     from beta9.config import ConfigContext, settings_context
 
+    from provider_service.settings import beta9_control_plane
+
     token = beam_api_token()
     if token == "":
         raise BeamBackendError(
-            "BEAM_TOKEN is required to use the Beam backend. "
-            "See https://docs.beam.cloud/v2/reference/py-sdk"
+            "BETA9_TOKEN or BEAM_TOKEN is required to use the beta9 backend."
         )
-    base = settings_context()
-    context = ConfigContext(
-        token=token,
-        gateway_host=base.gateway_host,
-        gateway_port=base.gateway_port,
-        api_url=base.api_url,
-        auth_url=base.auth_url,
-    )
+    plane = beta9_control_plane()
+    if plane is None:
+        _require_beam()
+        base = settings_context()
+        context = ConfigContext(
+            token=token,
+            gateway_host=base.gateway_host,
+            gateway_port=base.gateway_port,
+            api_url=base.api_url,
+            auth_url=base.auth_url,
+        )
+    else:
+        host, port, api_url = plane
+        os.environ["BETA9_GATEWAY_HOST"] = host
+        os.environ["BETA9_GATEWAY_PORT"] = str(port)
+        os.environ["BETA9_API_URL"] = api_url
+        os.environ["BETA9_TOKEN"] = token
+        context = ConfigContext(
+            token=token,
+            gateway_host=host,
+            gateway_port=port,
+            api_url=api_url,
+        )
     set_channel(context=context)
     return context
 
@@ -328,7 +344,7 @@ def find_named_deployment(name: str) -> Any | None:
 
 
 def find_deployment(model_id: str) -> Any | None:
-    from provider_service.providers.beam.capacity import warm_app_name
+    from provider_service.providers.beta9.capacity import warm_app_name
 
     warm = find_named_deployment(warm_app_name(model_id))
     if warm is not None:
@@ -361,7 +377,7 @@ def deploy_inference_pod(
     ``BEAM_ONDEMAND_ONLY=1`` reserves ``max_instances`` machines and skips
     the serverless Pod.
     """
-    from provider_service.providers.beam.capacity import (
+    from provider_service.providers.beta9.capacity import (
         ensure_ondemand_pool,
         pool_name_for,
         release_ondemand_pool,
@@ -374,7 +390,7 @@ def deploy_inference_pod(
     if not str(image or "").strip():
         raise BeamBackendError("image is required")
     if untrusted:
-        from provider_service.providers.beam.guest_gate import (
+        from provider_service.providers.beta9.guest_gate import (
             APP_PORT,
             LISTEN_PORT,
             edge_token,
@@ -667,7 +683,7 @@ def _delete_named_deployment(name: str) -> None:
     one error after the deployment, its containers, its volume, and its
     dashboard app have all been attempted.
     """
-    from provider_service.providers.beam.capacity import release_app_volumes
+    from provider_service.providers.beta9.capacity import release_app_volumes
 
     errors: list[str] = []
     matches: list[Any] = []
@@ -729,7 +745,7 @@ def lookup_pod_url(model_id: str) -> str:
 
 def describe_routes(model_id: str) -> dict[str, Any]:
     """URLs for the warm on-demand Pod and the serverless burst Pod."""
-    from provider_service.providers.beam.capacity import (
+    from provider_service.providers.beta9.capacity import (
         _pool_by_name,
         _ready_machines,
         pool_name_for,
@@ -765,7 +781,7 @@ def _url_of_deployment(deployment) -> str:
 
 
 def stop_inference_pod(model_id: str) -> dict[str, Any]:
-    from provider_service.providers.beam.capacity import (
+    from provider_service.providers.beta9.capacity import (
         release_ondemand_pool,
         warm_app_name,
     )
@@ -802,7 +818,7 @@ def update_pod_autoscaler(
     an update.
     """
     del worker_timeout, scale_up_threshold
-    from provider_service.providers.beam.capacity import split_capacity
+    from provider_service.providers.beta9.capacity import split_capacity
 
     persistent, burst = split_capacity(min_instances, max_instances)
     return {
@@ -852,7 +868,7 @@ def _container_status(status: str) -> str:
 
 
 def normalize_pod_instance(pod: dict[str, Any]) -> ProviderInstance:
-    from provider_service.providers.beam.capacity import function_name_for_app, is_warm_app
+    from provider_service.providers.beta9.capacity import function_name_for_app, is_warm_app
 
     app_name = str(pod.get("app_name") or "").strip()
     funcname = str(pod.get("funcname") or "").strip()
@@ -875,7 +891,7 @@ def normalize_pod_instance(pod: dict[str, Any]) -> ProviderInstance:
         state=state,
         status=status,
         warm=warm,
-        backend="beam",
+        backend="beta9",
     )
 
 
@@ -884,7 +900,7 @@ def summarize_pod_instances(
     *,
     min_instances: int = 0,
 ) -> ModelStatusSummary:
-    from provider_service.providers.beam.capacity import is_warm_app
+    from provider_service.providers.beta9.capacity import is_warm_app
 
     instances = [normalize_pod_instance(pod) for pod in pods]
     has_explicit_warm_info = any(
@@ -907,7 +923,7 @@ def summarize_pod_instances(
 def list_pod_instances() -> list[dict[str, Any]]:
     """Active Beam containers for SynapsAI pods in the standard provider format."""
     from beta9.clients.gateway import ListContainersRequest
-    from provider_service.providers.beam.capacity import (
+    from provider_service.providers.beta9.capacity import (
         function_name_for_app,
         is_warm_app,
     )
@@ -946,7 +962,7 @@ def list_pod_instances() -> list[dict[str, Any]]:
                 "state": _container_state(raw_status),
                 "status": _container_status(raw_status),
                 "warm": is_warm_app(name),
-                "backend": "beam",
+                "backend": "beta9",
                 "app_name": name,
                 "deployment_id": deployment_id,
             }
@@ -960,7 +976,7 @@ def list_pod_functions() -> list[dict[str, str]]:
         name = str(getattr(deployment, "name", "") or "")
         if not name.startswith("synapsai-"):
             continue
-        from provider_service.providers.beam.capacity import (
+        from provider_service.providers.beta9.capacity import (
             function_name_for_app,
         )
 
@@ -1172,7 +1188,7 @@ def wait_for_checkpoint(model_id: str, *, timeout_s: float | None = None, poll_s
 
 
 def _model_log_targets(model_id: str, *, include_deployments: bool) -> list[tuple[str, str, str]]:
-    from provider_service.providers.beam.capacity import warm_app_name
+    from provider_service.providers.beta9.capacity import warm_app_name
     from provider_service.settings import function_name_from_app, synapsai_app_name
 
     wanted = function_name_from_app(synapsai_app_name(model_id))

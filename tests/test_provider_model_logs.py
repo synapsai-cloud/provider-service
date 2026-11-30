@@ -2,9 +2,9 @@ import asyncio
 
 import pytest
 
-from provider_service.providers.beam import app as beam_app
-from provider_service.providers.beam.app import BeamBackendError
-from provider_service.providers.beam.adapter import BeamAdapter
+from provider_service.providers.beta9 import app as beam_app
+from provider_service.providers.beta9.app import BeamBackendError
+from provider_service.providers.beta9.adapter import Beta9Adapter
 from provider_service.providers.schema import tail_log_text
 
 
@@ -53,7 +53,7 @@ def test_beam_get_model_logs(monkeypatch):
     monkeypatch.setattr(beam_app, "_config_context", lambda: Context())
     monkeypatch.setattr(beam_app, "_gateway", lambda: Gateway())
     monkeypatch.setattr("httpx.get", fake_get)
-    adapter = BeamAdapter()
+    adapter = Beta9Adapter()
 
     async def _run():
         return await adapter.get_model_logs("text-generation-abc", tail=50)
@@ -111,7 +111,7 @@ def test_beam_application_logs_keep_stdout_and_advance_the_cursor(monkeypatch):
     monkeypatch.setattr(beam_app, "_config_context", lambda: Context())
     monkeypatch.setattr(beam_app, "_gateway", lambda: Gateway())
     monkeypatch.setattr("httpx.get", fake_get)
-    adapter = BeamAdapter()
+    adapter = Beta9Adapter()
 
     async def _run():
         first = await adapter.read_application_logs("text-generation-abc")

@@ -32,7 +32,7 @@ app = FastAPI(title="Provider service")
 DEFAULT_SOURCE_URL = "https://github.com/synapsai-cloud/provider-service"
 
 _ADAPTERS: dict[str, Any] = {}
-_BACKENDS = ("beam",)
+_BACKENDS = ("beta9", "beam")
 _OPS = {
     "base_url",
     "request_api_key",
@@ -89,34 +89,50 @@ def load_env_file() -> None:
                 os.environ.setdefault(key, value)
 
 
+def _canonical_backend(name: str) -> str:
+    if name == "beam":
+        return "beta9"
+    return name
+
+
 def _adapter(name: str) -> Any:
-    if name not in _BACKENDS:
+    name = _canonical_backend(name)
+    if name != "beta9":
         raise InferenceBackendError(
             "backend must be one of: " + ", ".join(_BACKENDS) + f" (got {name!r})"
         )
     cached = _ADAPTERS.get(name)
     if cached is not None:
         return cached
-    if name != "beam":
-        raise InferenceBackendError(f"backend must be beam (got {name!r})")
-    from provider_service.providers.beam.adapter import BeamAdapter
+    from provider_service.providers.beta9.adapter import Beta9Adapter
 
-    cached = BeamAdapter()
+    cached = Beta9Adapter()
     _ADAPTERS[name] = cached
     return cached
 
 
 def _special(backend: str, op: str, args: dict[str, Any]) -> Any:
-    if backend == "beam" and op == "split_capacity":
-        from provider_service.providers.beam.capacity import split_capacity
+    backend = _canonical_backend(backend)
+    if backend == "beta9" and op == "gpu_inventory":
+        from provider_service.providers.beta9.inventory import worker_gpu_rows
+
+        rows = worker_gpu_rows()
+        if rows is None:
+            return None
+        return [
+            {"gpu": row[1], "vram_mb": row[0], "usd_per_hour": row[2], "max_count": row[3]}
+            for row in rows
+        ]
+    if backend == "beta9" and op == "split_capacity":
+        from provider_service.providers.beta9.capacity import split_capacity
 
         return list(split_capacity(int(args.get("min_instances") or 0), int(args.get("max_instances") or 0)))
-    if backend == "beam" and op == "checkpoint_enabled":
+    if backend == "beta9" and op == "checkpoint_enabled":
         from provider_service.settings import beam_checkpoint_enabled
 
         return beam_checkpoint_enabled()
-    if backend == "beam" and op == "wait_for_checkpoint":
-        from provider_service.providers.beam.app import wait_for_checkpoint
+    if backend == "beta9" and op == "wait_for_checkpoint":
+        from provider_service.providers.beta9.app import wait_for_checkpoint
 
         wait_for_checkpoint(
             str(args.get("model_id") or ""),
@@ -124,8 +140,8 @@ def _special(backend: str, op: str, args: dict[str, Any]) -> Any:
             poll_s=float(args.get("poll_s") or 5.0),
         )
         return None
-    if backend == "beam" and op == "edge_headers":
-        from provider_service.providers.beam.guest_gate import edge_headers
+    if backend == "beta9" and op == "edge_headers":
+        from provider_service.providers.beta9.guest_gate import edge_headers
         from provider_service.settings import beam_api_token
 
         return edge_headers(str(args.get("model_id") or ""), beam_api_token())
