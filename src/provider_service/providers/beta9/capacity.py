@@ -1,10 +1,9 @@
 """On-demand machines for Beam replicas that stay up.
 
-Model deployment calls ``ensure_ondemand_pool`` from ``deploy_inference_pod``.
-``min=1, max=2`` reserves one machine and also deploys a serverless Pod for
-the extra replica. ``min=0`` deploys Pods only and does not reserve a machine.
-``BEAM_ONDEMAND_ONLY=1`` reserves the full ``max`` as on-demand machines and
-skips the serverless Pod, including when ``min`` is 0.
+``deploy_inference_pod`` creates one deployment for a scaling range.
+``min=1, max=2`` is that one Pod, with a floor of 1 and room to scale to 2.
+``min=max`` reserves on-demand machines for that Pod. ``min=0`` does not.
+``BEAM_ONDEMAND_ONLY=1`` reserves the full ``max`` as on-demand machines.
 """
 
 from __future__ import annotations
@@ -26,10 +25,10 @@ _POLL_SECONDS = 5
 def split_capacity(min_instances: int, max_instances: int) -> tuple[int, int]:
     """Return ``(persistent, burst_max)``.
 
-    ``min=1, max=2`` is one on-demand replica plus one serverless Pod.
-    ``min=0, max=2`` is serverless Pods only.
-    ``BEAM_ONDEMAND_ONLY=1`` returns ``(max, 0)`` so a zero minimum still
-    reserves on-demand machines and does not deploy a serverless Pod.
+    ``persistent`` is the floor. ``burst_max`` is the extra room above it.
+    A non-zero pair is still one deployment: the Pod uses both numbers as
+    its minimum and its scale-out. ``(n, 0)`` is the on-demand reservation.
+    ``BEAM_ONDEMAND_ONLY=1`` returns ``(max, 0)``.
     """
     from provider_service.settings import beam_ondemand_only
 

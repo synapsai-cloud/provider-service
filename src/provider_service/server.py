@@ -113,6 +113,10 @@ def _adapter(name: str) -> Any:
 
 def _special(backend: str, op: str, args: dict[str, Any]) -> Any:
     backend = _canonical_backend(backend)
+    if backend == "beta9" and op == "infra_usage":
+        from provider_service.providers.beta9.usage import fetch_usage_report
+
+        return fetch_usage_report()
     if backend == "beta9" and op == "gpu_inventory":
         from provider_service.providers.beta9.inventory import worker_gpu_rows
 

@@ -151,6 +151,7 @@ class Beta9Adapter:
         readiness_path: str | None = None,
         disk_gb: int | None = None,
         by_availability: bool = False,
+        max_retries: int = 0,
     ) -> dict[str, Any]:
         del disk_gb, by_availability
         if not command:
@@ -174,6 +175,7 @@ class Beta9Adapter:
             extra_env=extra_env,
             port=port,
             readiness_path=readiness_path,
+            max_retries=max_retries,
         )
         self._remember_capacity(model_id, created)
         return created
@@ -268,6 +270,7 @@ class Beta9Adapter:
         request_limit: int | None = None,
         disk_gb: int | None = None,
         by_availability: bool = False,
+        max_retries: int = 0,
     ) -> dict[str, Any]:
         del mode, disk_gb, by_availability
         limit = beam_target_concurrency(request_limit=request_limit)
@@ -287,6 +290,7 @@ class Beta9Adapter:
             scale_up_threshold=scale_up_threshold,
             untrusted=True,
             readiness_path=READY_PATH,
+            max_retries=max_retries,
         )
         self._remember_capacity(model_id, created)
         return created

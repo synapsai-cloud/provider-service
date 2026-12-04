@@ -1,9 +1,8 @@
 """Deploy a caller-supplied image on Beam.
 
-Scale-to-zero and extra replicas are serverless Pods. Replicas that must stay
-up (``min_instances``) run on a reserved on-demand machine.
-``BEAM_ONDEMAND_ONLY=1`` puts every replica, including ``min_instances`` 0,
-on a reserved on-demand machine.
+One model is one deployment. A range such as ``min=1, max=2`` is a single
+Pod with that floor and ceiling. On-demand machines are reserved only when
+``min`` equals ``max``, or when ``BEAM_ONDEMAND_ONLY=1`` reserves every replica.
 
 
 Beam docs used here:
@@ -252,6 +251,7 @@ def _build_pod(
     extra_env: dict[str, str] | None = None,
     port: int | None = None,
     readiness_path: str | None = None,
+    max_retries: int = 0,
 ):
     from beam import Pod
 
@@ -281,6 +281,13 @@ def _build_pod(
         checkpoint_readiness_port=listen,
         checkpoint_readiness_timeout=_checkpoint_timeout(),
         pool=pool,
+    )
+    from beta9.type import TaskPolicy
+
+    pod.task_policy = TaskPolicy(
+        max_retries=max(0, int(max_retries)),
+        timeout=int(getattr(pod.task_policy, "timeout", 0) or 0),
+        ttl=int(getattr(pod.task_policy, "ttl", 0) or 0),
     )
     pod.autoscaler = _autoscaler(
         min_instances=min_instances,
@@ -369,13 +376,14 @@ def deploy_inference_pod(
     untrusted: bool = False,
     port: int | None = None,
     readiness_path: str | None = None,
+    max_retries: int = 0,
 ) -> dict[str, Any]:
-    """Create or update Beam capacity for one model and return its URL.
+    """Create or update one Beam deployment for one model and return its URL.
 
-    Persistent replicas (``min_instances``) are reserved on-demand machines.
-    Anything above that minimum is a serverless Pod that scales from zero.
-    ``BEAM_ONDEMAND_ONLY=1`` reserves ``max_instances`` machines and skips
-    the serverless Pod.
+    A range such as ``min=1, max=2`` is a single Pod with that floor and
+    ceiling. A second warm deployment is not created. On-demand machines are
+    reserved only when there is no scale-out room (``min`` equals ``max``),
+    or when ``BEAM_ONDEMAND_ONLY=1`` reserves the full maximum.
     """
     from provider_service.providers.beta9.capacity import (
         ensure_ondemand_pool,
@@ -417,7 +425,7 @@ def deploy_inference_pod(
         tasks_per_container = beam_target_concurrency(scale_up_threshold)
     tasks_per_container = max(1, int(tasks_per_container))
     pod_gpu = beam_gpu(vram_mb, gpu_count) if burst else ""
-    reserved_gpu = beam_ondemand_gpu(vram_mb, gpu_count) if persistent else ""
+    reserved_gpu = beam_ondemand_gpu(vram_mb, gpu_count) if persistent and not burst else ""
     burst_name = synapsai_app_name(model_id)
     warm_name = warm_app_name(model_id)
     persistent_url = ""
@@ -425,7 +433,31 @@ def deploy_inference_pod(
     persistent_id = ""
     burst_id = ""
 
-    if persistent:
+    if persistent and burst:
+        # One backend owns the whole range, so it is one deployment. Drop a
+        # warm twin left by an older deploy.
+        _delete_named_deployment(warm_name)
+        release_ondemand_pool(model_id)
+        burst_id, burst_url = _deploy_named_pod(
+            name=burst_name,
+            command=command,
+            image=resolved_image,
+            gpu=pod_gpu,
+            gpu_count=gpu_count,
+            vram_mb=vram_mb,
+            min_instances=persistent,
+            max_instances=persistent + burst,
+            worker_timeout=worker_timeout,
+            scale_up_threshold=scale_up_threshold,
+            hf_token=hf_token,
+            tasks_per_container=tasks_per_container,
+            extra_env=extra_env,
+            untrusted=untrusted,
+            port=port,
+            readiness_path=readiness_path,
+            max_retries=max_retries,
+        )
+    elif persistent:
         pool = ensure_ondemand_pool(
             model_id=model_id,
             gpu=reserved_gpu,
@@ -451,12 +483,14 @@ def deploy_inference_pod(
             untrusted=untrusted,
             port=port,
             readiness_path=readiness_path,
+            max_retries=max_retries,
         )
+        _delete_named_deployment(burst_name)
     else:
         _delete_named_deployment(warm_name)
         release_ondemand_pool(model_id)
 
-    if burst:
+    if burst and not persistent:
         burst_id, burst_url = _deploy_named_pod(
             name=burst_name,
             command=command,
@@ -474,9 +508,8 @@ def deploy_inference_pod(
             untrusted=untrusted,
             port=port,
             readiness_path=readiness_path,
+            max_retries=max_retries,
         )
-    elif persistent:
-        _delete_named_deployment(burst_name)
 
     url = persistent_url or burst_url
     if not url:
@@ -490,7 +523,7 @@ def deploy_inference_pod(
         "burst_url": burst_url,
         "persistent_instances": persistent,
         "burst_max": burst,
-        "pool": pool_name_for(model_id) if persistent else "",
+        "pool": pool_name_for(model_id) if persistent_url else "",
         "image": resolved_image,
         "gpu": reserved_gpu if persistent_url else pod_gpu,
         "tasks_per_container": tasks_per_container,
