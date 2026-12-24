@@ -167,21 +167,43 @@ def _upsert_beam_secret(name: str, value: str) -> None:
         client.close()
 
 
-def _ensure_registry_secrets(image: str) -> list[str] | None:
-    """Write GHCR credentials into the Beam account and return their secret names."""
-    names = beam_registry_secret_names(image)
-    if not names:
-        return None
-    username, password = registry_credentials()
-    _upsert_beam_secret(names[0], username)
-    _upsert_beam_secret(names[1], password)
+def _ensure_registry_secrets(
+    image: str,
+    username: str | None = None,
+    password: str | None = None,
+) -> list[str] | None:
+    """Write pull credentials into the Beam account and return their secret names.
+
+    Model-specific credentials use their own secret names so they do not
+    replace the workspace GHCR token used by managed images.
+    """
+    import hashlib
+
+    user = (username or "").strip()
+    token = (password or "").strip()
+    if user and token:
+        digest = hashlib.sha256(f"{user}:{token}".encode()).hexdigest()[:12]
+        names = [f"REG_USER_{digest}", f"REG_TOKEN_{digest}"]
+    else:
+        names = beam_registry_secret_names(image)
+        if not names:
+            return None
+        user, token = registry_credentials()
+        if user == "" or token == "":
+            return None
+    _upsert_beam_secret(names[0], user)
+    _upsert_beam_secret(names[1], token)
     return names
 
 
-def _inference_image(image: str):
+def _inference_image(
+    image: str,
+    username: str | None = None,
+    password: str | None = None,
+):
     from beam import Image
 
-    creds = _ensure_registry_secrets(image)
+    creds = _ensure_registry_secrets(image, username, password)
     if creds:
         return Image.from_registry(image, credentials=creds)
     return Image.from_registry(image)
@@ -252,6 +274,8 @@ def _build_pod(
     port: int | None = None,
     readiness_path: str | None = None,
     max_retries: int = 0,
+    registry_username: str | None = None,
+    registry_access_token: str | None = None,
 ):
     from beam import Pod
 
@@ -268,7 +292,7 @@ def _build_pod(
         name=name,
         entrypoint=list(command),
         ports=[listen],
-        image=_inference_image(image),
+        image=_inference_image(image, registry_username, registry_access_token),
         gpu=gpu,
         gpu_count=int(gpu_count or 1),
         cpu=beam_pod_cpu(),
@@ -377,6 +401,8 @@ def deploy_inference_pod(
     port: int | None = None,
     readiness_path: str | None = None,
     max_retries: int = 0,
+    registry_username: str | None = None,
+    registry_access_token: str | None = None,
 ) -> dict[str, Any]:
     """Create or update one Beam deployment for one model and return its URL.
 
@@ -456,6 +482,8 @@ def deploy_inference_pod(
             port=port,
             readiness_path=readiness_path,
             max_retries=max_retries,
+            registry_username=registry_username,
+            registry_access_token=registry_access_token,
         )
     elif persistent:
         pool = ensure_ondemand_pool(
@@ -484,6 +512,8 @@ def deploy_inference_pod(
             port=port,
             readiness_path=readiness_path,
             max_retries=max_retries,
+            registry_username=registry_username,
+            registry_access_token=registry_access_token,
         )
         _delete_named_deployment(burst_name)
     else:
@@ -509,6 +539,8 @@ def deploy_inference_pod(
             port=port,
             readiness_path=readiness_path,
             max_retries=max_retries,
+            registry_username=registry_username,
+            registry_access_token=registry_access_token,
         )
 
     url = persistent_url or burst_url

@@ -39,14 +39,22 @@ def test_backend_rejects_unknown_name():
 def test_beam_gpu_picks_smallest_fit():
     assert beam_gpu(16000, 1) == "RTX4090"
     assert beam_gpu(24000, 1) == "RTX4090"
-    assert beam_gpu(24000, 2) == "RTX4090"
-    assert beam_gpu(32 * 1024, 1) == "RTX5090"
-    assert beam_gpu(80000, 1) == "H100"
     try:
-        beam_gpu(96 * 1024, 1)
+        beam_gpu(24000, 2)
+        raise AssertionError("expected InferenceBackendError")
+    except InferenceBackendError:
+        pass
+    assert beam_gpu(32 * 1024, 1) == "H100"
+    assert beam_gpu(80000, 1) == "H100"
+    assert beam_gpu(96 * 1024, 1) == "H200"
+    assert beam_gpu(141 * 1024, 1) == "H200"
+    assert beam_gpu(180 * 1024, 1) == "B200"
+    assert beam_gpu(288 * 1024, 1) == "B300"
+    try:
+        beam_gpu(289 * 1024, 1)
         raise AssertionError("expected InferenceBackendError")
     except InferenceBackendError as exc:
-        assert "80 GB" in str(exc)
+        assert "288 GB" in str(exc)
 
 
 def test_beam_ondemand_gpu_uses_the_wider_catalog():

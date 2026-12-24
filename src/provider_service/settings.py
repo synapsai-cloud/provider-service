@@ -11,7 +11,11 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
-from provider_service.providers.beta9.gpus import BEAM_ONDEMAND_GPUS, BEAM_POD_GPUS
+from provider_service.providers.beta9.gpus import (
+    BEAM_ONDEMAND_GPUS,
+    BEAM_POD_GPUS,
+    MAX_GPU_COUNT,
+)
 
 INFERENCE_BACKENDS = ("beta9",)
 _V3_BACKENDS = frozenset({"beta9"})
@@ -277,8 +281,11 @@ def gpu_catalog(backend: str, *, warm: bool = False, gpu_count: int = 1) -> tupl
     from provider_service.providers.beta9.inventory import worker_gpu_rows
 
     live = worker_gpu_rows()
-    catalog = live if live is not None else (BEAM_ONDEMAND_GPUS if warm else BEAM_POD_GPUS)
-    return _cards_for_count(catalog, gpu_count)
+    if live is not None:
+        return _cards_for_count(live, gpu_count)
+    if max(1, int(gpu_count or 1)) > MAX_GPU_COUNT:
+        return ()
+    return BEAM_ONDEMAND_GPUS if warm else BEAM_POD_GPUS
 
 
 def _cards_for_count(catalog: tuple, gpu_count: int) -> tuple:
@@ -336,7 +343,22 @@ class GpuPlan:
 # Tensor-parallel counts. Eight is not a price option: it is used only when
 # four of the largest card still cannot hold the model.
 _PLAN_GPU_COUNTS = (1, 2, 4, 8)
-_PLAN_GPU_LIMIT = 8
+
+
+def max_gpu_count() -> int:
+    """Most GPUs of one type Beam places on a single replica.
+
+    A custom control plane uses the most copies of one GPU on any worker.
+    The public gateway uses ``MAX_GPU_COUNT``.
+    """
+    from provider_service.providers.beta9.inventory import worker_gpu_rows
+
+    live = worker_gpu_rows()
+    if live is not None:
+        if not live:
+            return 0
+        return max(int(row[3]) for row in live)
+    return int(MAX_GPU_COUNT)
 
 
 def plan_gpus(total_vram_mb: int, backend: str, *, warm: bool = False) -> GpuPlan:
@@ -351,11 +373,12 @@ def plan_gpus(total_vram_mb: int, backend: str, *, warm: bool = False) -> GpuPla
     total = int(total_vram_mb or 0)
     if total <= 0:
         raise InferenceBackendError("vram_mb must be a positive integer")
+    limit = max_gpu_count()
     candidates: list[tuple[float, int, int, tuple]] = []
     saw_catalog = False
     four_of_upper_fits = False
     for count in _PLAN_GPU_COUNTS:
-        if count > _PLAN_GPU_LIMIT:
+        if count > limit:
             continue
         catalog = gpu_catalog(name, warm=warm, gpu_count=count)
         if not catalog:
@@ -376,7 +399,7 @@ def plan_gpus(total_vram_mb: int, backend: str, *, warm: bool = False) -> GpuPla
         raise InferenceBackendError(f"{name} has no GPU cards.")
     if not candidates:
         raise InferenceBackendError(
-            f"{name} cannot cover {total // 1024} GB even split across {_PLAN_GPU_LIMIT} GPUs."
+            f"{name} cannot cover {total // 1024} GB even split across {limit} GPUs."
         )
     _price, count, per_gpu, row = min(candidates, key=lambda item: (item[0], item[1]))
     return GpuPlan(
@@ -448,7 +471,7 @@ def beam_ondemand_only() -> bool:
 
 
 def beam_gpu(vram_mb: int, gpu_count: int = 1) -> str:
-    """Map one GPU's VRAM onto a serverless Beam GPU (``RTX4090``, ``RTX5090``, ``H100``).
+    """Map one GPU's VRAM onto a serverless Beam GPU (``RTX4090``, ``H100``, ``H200``, ``B200``, ``B300``).
 
     ``gpu_count`` is not folded into the name. The Pod requests that many of
     the chosen type on one machine.

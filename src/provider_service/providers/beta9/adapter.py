@@ -271,6 +271,8 @@ class Beta9Adapter:
         disk_gb: int | None = None,
         by_availability: bool = False,
         max_retries: int = 0,
+        registry_username: str | None = None,
+        registry_access_token: str | None = None,
     ) -> dict[str, Any]:
         del mode, disk_gb, by_availability
         limit = beam_target_concurrency(request_limit=request_limit)
@@ -291,6 +293,8 @@ class Beta9Adapter:
             untrusted=True,
             readiness_path=READY_PATH,
             max_retries=max_retries,
+            registry_username=registry_username,
+            registry_access_token=registry_access_token,
         )
         self._remember_capacity(model_id, created)
         return created
