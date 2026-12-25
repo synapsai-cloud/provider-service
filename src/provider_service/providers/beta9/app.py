@@ -276,10 +276,16 @@ def _build_pod(
     max_retries: int = 0,
     registry_username: str | None = None,
     registry_access_token: str | None = None,
+    untrusted: bool = False,
+    weight_gb: float = 0.0,
 ):
     from beam import Pod
 
     listen = int(port or DEFAULT_LISTEN_PORT)
+    count = int(gpu_count or 1)
+    # Beam turns checkpointing off above one GPU. Sleeping then would leave
+    # the only replica unable to serve until something woke it.
+    sleep_for_checkpoint = beam_checkpoint_enabled() and count == 1 and not untrusted
     env: dict[str, str] = {
         "PORT": str(listen),
         "CUDA_VISIBLE_DEVICES": cuda_visible_devices_value(gpu_count),
@@ -288,15 +294,21 @@ def _build_pod(
         env["HF_TOKEN"] = hf_token
     if extra_env:
         env.update({key: value for key, value in extra_env.items() if value})
+    if sleep_for_checkpoint:
+        env["SYNAPSAI_BEAM_CHECKPOINT"] = "1"
     pod = Pod(
         name=name,
         entrypoint=list(command),
         ports=[listen],
         image=_inference_image(image, registry_username, registry_access_token),
         gpu=gpu,
-        gpu_count=int(gpu_count or 1),
+        gpu_count=count,
         cpu=beam_pod_cpu(),
-        memory=beam_pod_memory(vram_mb, gpu_count),
+        memory=beam_pod_memory(
+            vram_mb,
+            gpu_count,
+            weight_gb=weight_gb if sleep_for_checkpoint else 0.0,
+        ),
         env=env,
         keep_warm_seconds=-1 if persistent else _keep_warm_seconds(worker_timeout),
         authorized=not beam_server_unauthenticated(),
@@ -403,6 +415,7 @@ def deploy_inference_pod(
     max_retries: int = 0,
     registry_username: str | None = None,
     registry_access_token: str | None = None,
+    weight_gb: float = 0.0,
 ) -> dict[str, Any]:
     """Create or update one Beam deployment for one model and return its URL.
 
@@ -484,6 +497,7 @@ def deploy_inference_pod(
             max_retries=max_retries,
             registry_username=registry_username,
             registry_access_token=registry_access_token,
+            weight_gb=weight_gb,
         )
     elif persistent:
         pool = ensure_ondemand_pool(
@@ -514,6 +528,7 @@ def deploy_inference_pod(
             max_retries=max_retries,
             registry_username=registry_username,
             registry_access_token=registry_access_token,
+            weight_gb=weight_gb,
         )
         _delete_named_deployment(burst_name)
     else:
@@ -541,6 +556,7 @@ def deploy_inference_pod(
             max_retries=max_retries,
             registry_username=registry_username,
             registry_access_token=registry_access_token,
+            weight_gb=weight_gb,
         )
 
     url = persistent_url or burst_url
@@ -565,7 +581,6 @@ def deploy_inference_pod(
 
 def _deploy_named_pod(**kwargs) -> tuple[str, str]:
     name = kwargs["name"]
-    kwargs.pop("untrusted", None)
     pod = _build_pod(**kwargs)
     context = _config_context()
     details, ok = pod.deploy(name=name, context=context)

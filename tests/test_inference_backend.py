@@ -81,6 +81,9 @@ def test_beam_pod_memory_matches_vram(monkeypatch):
     assert beam_pod_memory(24 * 1024, 2) == "48Gi"
     monkeypatch.setenv("BEAM_POD_MEMORY", "16Gi")
     assert beam_pod_memory(80 * 1024, 1) == "16Gi"
+    monkeypatch.delenv("BEAM_POD_MEMORY", raising=False)
+    assert beam_pod_memory(24 * 1024, 1, weight_gb=0.81) == "25Gi"
+    assert beam_pod_memory(12 * 1024, 1, weight_gb=0.81) == "17Gi"
 
 
 def test_beam_ondemand_only_follows_the_env(monkeypatch):

@@ -152,6 +152,7 @@ class Beta9Adapter:
         disk_gb: int | None = None,
         by_availability: bool = False,
         max_retries: int = 0,
+        weight_gb: float = 0.0,
     ) -> dict[str, Any]:
         del disk_gb, by_availability
         if not command:
@@ -166,6 +167,7 @@ class Beta9Adapter:
             image=image,
             gpu_count=gpu_count,
             vram_mb=vram_mb,
+            weight_gb=weight_gb,
             min_instances=min_instances,
             max_instances=max_instances,
             worker_timeout=worker_timeout,

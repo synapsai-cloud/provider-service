@@ -6,6 +6,7 @@ This process only runs Beam. InferX, Modal, and Runpod live in ``modules``.
 
 from __future__ import annotations
 
+import math
 import os
 import re
 from dataclasses import dataclass
@@ -513,18 +514,26 @@ def beam_pod_cpu() -> float:
 BEAM_MIN_POD_MEMORY_GIB = 16
 
 
-def beam_pod_ram_gib(vram_mb: int, gpu_count: int = 1) -> int:
-    """Host RAM in GiB: requested VRAM across the pod, and at least 16 GiB."""
+def beam_pod_ram_gib(vram_mb: int, gpu_count: int = 1, weight_gb: float = 0.0) -> int:
+    """Host RAM in GiB: requested VRAM across the pod, and at least 16 GiB.
+
+    A checkpoint sleep offloads the weights into this RAM, so ``weight_gb`` is
+    added on top of that floor.
+    """
     requested = max(1, (int(vram_mb or 0) * int(gpu_count or 1)) // 1024)
-    return max(BEAM_MIN_POD_MEMORY_GIB, requested)
+    base = max(BEAM_MIN_POD_MEMORY_GIB, requested)
+    extra = float(weight_gb or 0.0)
+    if extra <= 0:
+        return base
+    return int(math.ceil(base + extra))
 
 
-def beam_pod_memory(vram_mb: int, gpu_count: int = 1) -> str:
+def beam_pod_memory(vram_mb: int, gpu_count: int = 1, weight_gb: float = 0.0) -> str:
     """Host RAM for a Beam pod. ``BEAM_POD_MEMORY`` overrides the 16 GiB minimum."""
     override = _first_nonempty(os.getenv("BEAM_POD_MEMORY"))
     if override != "":
         return override
-    return f"{beam_pod_ram_gib(vram_mb, gpu_count)}Gi"
+    return f"{beam_pod_ram_gib(vram_mb, gpu_count, weight_gb)}Gi"
 
 
 def beam_registry_secret_names(image: str) -> list[str] | None:
