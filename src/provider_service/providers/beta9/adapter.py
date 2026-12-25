@@ -334,9 +334,9 @@ class Beta9Adapter:
         del funcname, fprevision, tenant, namespace
         return await asyncio.to_thread(beam_app.stop_pod_container, pod_id)
 
-    async def get_model_logs(self, model_id: str, *, tail: int = 200) -> str:
+    async def get_model_logs(self, model_id: str, *, tail: int = 200, history: bool = False) -> str:
         """Recent container output for this model's Beam pods."""
-        return await asyncio.to_thread(beam_app.get_model_logs, model_id, tail=tail)
+        return await asyncio.to_thread(beam_app.get_model_logs, model_id, tail=tail, history=history)
 
     async def read_application_logs(self, model_id: str, *, cursor: str = "") -> ApplicationLogs:
         """Stdout from running custom-image containers. Beam system lines are omitted."""

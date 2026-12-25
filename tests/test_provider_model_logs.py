@@ -65,6 +65,58 @@ def test_beam_get_model_logs(monkeypatch):
     assert "CUDA_VISIBLE_DEVICES environment variable is not set" in text
 
 
+def test_beam_get_model_logs_history_reads_the_deployment_while_a_container_runs(monkeypatch):
+    monkeypatch.setattr(
+        beam_app,
+        "list_pod_instances",
+        lambda: [{"id": "container-2", "funcname": "text-generation-abc", "state": "Running"}],
+    )
+    monkeypatch.setattr(
+        beam_app,
+        "find_named_deployment",
+        lambda name: type("Deployment", (), {"id": "dep-1"})() if name == "synapsai-text-generation-abc" else None,
+    )
+
+    class Context:
+        token = "beam-token"
+        http_url = "https://app.beam.cloud"
+
+    class Workspace:
+        workspace_id = "ws-1"
+
+    class Gateway:
+        def export_workspace_config(self, request):
+            del request
+            return Workspace()
+
+    captured = {}
+
+    class Response:
+        status_code = 200
+        text = ""
+
+        def json(self):
+            return {
+                "logs": [
+                    {"message": "INFERENCE_SERVER_LOAD_ATTEMPT"},
+                    {"message": "INFERENCE_SERVER_LOAD_ATTEMPT"},
+                ]
+            }
+
+    def fake_get(url, **kwargs):
+        captured["params"] = kwargs["params"]
+        return Response()
+
+    monkeypatch.setattr(beam_app, "_config_context", lambda: Context())
+    monkeypatch.setattr(beam_app, "_gateway", lambda: Gateway())
+    monkeypatch.setattr("httpx.get", fake_get)
+
+    text = beam_app.get_model_logs("text-generation-abc", tail=50, history=True)
+    assert captured["params"]["object_type"] == "BETA9_DEPLOYMENT"
+    assert captured["params"]["object_id"] == "dep-1"
+    assert text.count("INFERENCE_SERVER_LOAD_ATTEMPT") == 2
+
+
 def test_beam_application_logs_keep_stdout_and_advance_the_cursor(monkeypatch):
     monkeypatch.setattr(
         beam_app,

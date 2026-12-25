@@ -678,6 +678,11 @@ def _beam_absence(message: str) -> bool:
     return "not found" in text or "not active" in text or "already" in text
 
 
+def _beam_response_error(response) -> str:
+    """Beam gateway replies use either ``err_msg`` or ``error_msg``."""
+    return str(getattr(response, "err_msg", "") or getattr(response, "error_msg", "") or "")
+
+
 def _remember_delete_error(errors: list[str], label: str, exc: Exception) -> None:
     logger.error("%s: %s", label, exc)
     errors.append(f"{label}: {exc}")
@@ -705,7 +710,7 @@ def _stop_deployment_containers(gateway, deployment) -> None:
     stub_id = str(getattr(deployment, "stub_id", "") or "")
     response = gateway.list_containers(ListContainersRequest())
     if not getattr(response, "ok", False):
-        message = str(getattr(response, "err_msg", "") or "")
+        message = _beam_response_error(response)
         raise BeamBackendError(message or "Failed to list Beam containers")
     for container in response.containers or []:
         container_deployment = str(getattr(container, "deployment_id", "") or "")
@@ -721,10 +726,40 @@ def _stop_deployment_containers(gateway, deployment) -> None:
         if getattr(stopped, "ok", False):
             logger.info("Stopped Beam container %s", container_id)
             continue
-        message = str(getattr(stopped, "err_msg", "") or "")
+        message = _beam_response_error(stopped)
         if _beam_absence(message):
             continue
+        # stop_deployment already asks Beam to stop these containers. A second
+        # stop can fail while that first stop is still in progress.
+        if _wait_until_container_stopped(gateway, container_id):
+            logger.info("Beam container %s stopped after the deployment stop", container_id)
+            continue
         raise BeamBackendError(message or f"Failed to stop Beam container {container_id}")
+
+
+def _listed_container(gateway, container_id: str):
+    from beta9.clients.gateway import ListContainersRequest
+
+    response = gateway.list_containers(ListContainersRequest())
+    if not getattr(response, "ok", False):
+        return False, None
+    for container in response.containers or []:
+        if str(getattr(container, "container_id", "") or "") == container_id:
+            return True, container
+    return True, None
+
+
+def _wait_until_container_stopped(gateway, container_id: str, *, timeout_s: float = 8.0) -> bool:
+    deadline = time.monotonic() + max(0.0, timeout_s)
+    while True:
+        listed, container = _listed_container(gateway, container_id)
+        if listed and container is None:
+            return True
+        if container is not None and _container_state(str(getattr(container, "status", "") or "")) == "Stopping":
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.4)
 
 
 def _delete_deployment_record(gateway, name: str, deployment_id: str) -> None:
@@ -1253,7 +1288,6 @@ def wait_for_checkpoint(model_id: str, *, timeout_s: float | None = None, poll_s
 
 
 def _model_log_targets(model_id: str, *, include_deployments: bool) -> list[tuple[str, str, str]]:
-    from provider_service.providers.beta9.capacity import warm_app_name
     from provider_service.settings import function_name_from_app, synapsai_app_name
 
     wanted = function_name_from_app(synapsai_app_name(model_id))
@@ -1268,6 +1302,14 @@ def _model_log_targets(model_id: str, *, include_deployments: bool) -> list[tupl
         targets.append((container_id, "BETA9_CONTAINER", f"{container_id} ({state})"))
     if targets or not include_deployments:
         return targets
+    return _deployment_log_targets(model_id)
+
+
+def _deployment_log_targets(model_id: str) -> list[tuple[str, str, str]]:
+    from provider_service.providers.beta9.capacity import warm_app_name
+    from provider_service.settings import synapsai_app_name
+
+    targets: list[tuple[str, str, str]] = []
     for name in (synapsai_app_name(model_id), warm_app_name(model_id)):
         deployment = find_named_deployment(name)
         if deployment is None:
@@ -1293,13 +1335,20 @@ def _beam_log_auth() -> tuple[str, str, str]:
     return workspace_id, str(context.http_url or ""), token
 
 
-def get_model_logs(model_id: str, *, tail: int = 200) -> str:
+def get_model_logs(model_id: str, *, tail: int = 200, history: bool = False) -> str:
     """Recent container output for this model's Beam pods.
 
     Running containers are read first. When none are listed, the deployment
     log is used so a replica that already exited can still be inspected.
+    ``history`` reads that deployment log even while a replacement container
+    is running, so load attempts from earlier replicas stay visible.
     """
-    targets = _model_log_targets(model_id, include_deployments=True)
+    if history:
+        targets = _deployment_log_targets(model_id)
+        if not targets:
+            targets = _model_log_targets(model_id, include_deployments=True)
+    else:
+        targets = _model_log_targets(model_id, include_deployments=True)
     if not targets:
         return ""
 
@@ -1367,10 +1416,10 @@ def stop_pod_container(container_id: str) -> dict[str, Any]:
     gateway = _gateway()
     response = gateway.stop_container(StopContainerRequest(container_id=target))
     if not response.ok:
-        message = str(getattr(response, "err_msg", "") or "").lower()
+        message = _beam_response_error(response).lower()
         if "not found" in message:
             return {"ok": True, "missing": True, "id": target}
         raise BeamBackendError(
-            getattr(response, "err_msg", None) or f"Failed to stop Beam container {target}"
+            _beam_response_error(response) or f"Failed to stop Beam container {target}"
         )
     return {"ok": True, "id": target}
