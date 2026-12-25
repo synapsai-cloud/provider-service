@@ -21,7 +21,9 @@ cp .env.example .env
 provider-service start
 ```
 
-`start` runs the service in the background. `provider-service stop` stops it, and `provider-service restart` stops it and starts it again. The process id is written to `.provider-service.pid` in the current directory, and output goes to `.provider-service.log`. Run the commands from this directory so they find `.env`.
+`start` runs the service in the background. `provider-service stop` stops it, and `provider-service restart` stops it and starts it again. `provider-service status` prints the pid file, the process listening on the service port, and whether `/health` answers.
+
+The service home is independent of the current directory. It is `PROVIDER_SERVICE_HOME` when that is set, otherwise the checkout that contains this package, otherwise `/opt/synapsai/provider-service` when that directory exists. The pid file is `<home>/.provider-service.pid`, the log is `<home>/.provider-service.log`, and settings come from `<home>/.env`. `start` appends to the log. `stop` kills the recorded pid and any `provider_service` process still listening on the service port.
 
 `provider-service run` and `python -m provider_service` run the service in the foreground.
 

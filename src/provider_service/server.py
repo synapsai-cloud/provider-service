@@ -6,8 +6,10 @@ operation. Beam credentials are read from this process environment.
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import os
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import fields, is_dataclass
 from pathlib import Path
 from typing import Any
@@ -15,6 +17,7 @@ from typing import Any
 from fastapi import FastAPI, Header
 from fastapi.responses import JSONResponse
 
+from provider_service.paths import service_home
 from provider_service.providers.schema import (
     ApplicationLogs,
     InferenceRoute,
@@ -32,6 +35,9 @@ app = FastAPI(title="Provider service")
 DEFAULT_SOURCE_URL = "https://github.com/synapsai-cloud/provider-service"
 
 _ADAPTERS: dict[str, Any] = {}
+# One worker keeps Beam's process state serialized and leaves the event loop
+# free so GET /health still answers while a Beam call is in flight.
+_OP_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="provider-op")
 _BACKENDS = ("beta9", "beam")
 _OPS = {
     "base_url",
@@ -69,6 +75,7 @@ _TYPES = {
 def load_env_file() -> None:
     """Load ``.env`` without overriding variables already set in the process."""
     candidates = (
+        service_home() / ".env",
         Path.cwd() / ".env",
         Path(__file__).resolve().parents[2] / ".env",
     )
@@ -217,9 +224,13 @@ async def invoke(body: dict[str, Any], authorization: str | None = Header(defaul
             status_code=400,
         )
     try:
-        result = dispatch(backend, op, args)
-        if inspect.iscoroutine(result):
-            result = await result
+        result = await asyncio.get_running_loop().run_in_executor(
+            _OP_EXECUTOR,
+            _run_dispatch,
+            backend,
+            op,
+            args,
+        )
     except Exception as exc:
         known = isinstance(exc, InferenceBackendError)
         return JSONResponse(
@@ -227,3 +238,10 @@ async def invoke(body: dict[str, Any], authorization: str | None = Header(defaul
             status_code=400 if known else 500,
         )
     return JSONResponse({"ok": True, "result": encode(result)})
+
+
+def _run_dispatch(backend: str, op: str, args: dict[str, Any]) -> Any:
+    result = dispatch(backend, op, args)
+    if inspect.iscoroutine(result):
+        return asyncio.run(result)
+    return result
