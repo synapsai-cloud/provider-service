@@ -35,9 +35,9 @@ app = FastAPI(title="Provider service")
 DEFAULT_SOURCE_URL = "https://github.com/synapsai-cloud/provider-service"
 
 _ADAPTERS: dict[str, Any] = {}
-# One worker keeps Beam's process state serialized and leaves the event loop
-# free so GET /health still answers while a Beam call is in flight.
-_OP_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="provider-op")
+# Deploy and checkpoint waits run for minutes. Status polls must not queue
+# behind them: infra treats a 120s /v1 timeout as the service being down.
+_OP_EXECUTOR = ThreadPoolExecutor(max_workers=8, thread_name_prefix="provider-op")
 _BACKENDS = ("beta9", "beam")
 _OPS = {
     "base_url",

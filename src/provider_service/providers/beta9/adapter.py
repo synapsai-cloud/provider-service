@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import shlex
+import threading
 from typing import Any
 
 from provider_service.providers.beta9 import app as beam_app
@@ -83,6 +84,7 @@ class Beta9Adapter:
     def __init__(self) -> None:
         self._urls: dict[str, str] = {}
         self._routes: dict[str, _RouteBook] = {}
+        self._state_lock = threading.Lock()
 
     @property
     def base_url(self) -> str:
@@ -94,10 +96,12 @@ class Beta9Adapter:
         return beam_api_token()
 
     def remember_url(self, model_id: str, url: str) -> None:
-        self._urls[str(model_id)] = str(url).rstrip("/")
+        with self._state_lock:
+            self._urls[str(model_id)] = str(url).rstrip("/")
 
     def model_inference_url(self, model_id: str) -> str:
-        cached = self._urls.get(str(model_id))
+        with self._state_lock:
+            cached = self._urls.get(str(model_id))
         if cached:
             return cached
         url = beam_app.lookup_pod_url(model_id)
@@ -186,17 +190,19 @@ class Beta9Adapter:
         self.remember_url(model_id, created["url"])
         persistent = int(created.get("persistent_instances") or 0)
         per_replica = int(created.get("tasks_per_container") or beam_target_concurrency())
-        self._routes[str(model_id)] = _RouteBook(
-            persistent_url=str(created.get("persistent_url") or ""),
-            burst_url=str(created.get("burst_url") or ""),
-            persistent_instances=persistent,
-            per_replica=per_replica,
-            persistent_slots=persistent * per_replica,
-        )
+        with self._state_lock:
+            self._routes[str(model_id)] = _RouteBook(
+                persistent_url=str(created.get("persistent_url") or ""),
+                burst_url=str(created.get("burst_url") or ""),
+                persistent_instances=persistent,
+                per_replica=per_replica,
+                persistent_slots=persistent * per_replica,
+            )
 
     async def _book(self, model_id: str) -> _RouteBook:
         key = str(model_id)
-        book = self._routes.get(key)
+        with self._state_lock:
+            book = self._routes.get(key)
         if book is not None:
             return book
         described = await asyncio.to_thread(beam_app.describe_routes, model_id)
@@ -209,7 +215,11 @@ class Beta9Adapter:
             per_replica=per_replica,
             persistent_slots=persistent * per_replica,
         )
-        self._routes[key] = book
+        with self._state_lock:
+            existing = self._routes.get(key)
+            if existing is not None:
+                return existing
+            self._routes[key] = book
         if book.persistent_url or book.burst_url:
             self.remember_url(model_id, book.persistent_url or book.burst_url)
         return book
@@ -223,8 +233,9 @@ class Beta9Adapter:
     ) -> InferenceRoute:
         del task
         book = await self._book(model_id)
-        book.set_per_replica(beam_target_concurrency(request_limit=request_limit))
-        role, url = book.take()
+        with self._state_lock:
+            book.set_per_replica(beam_target_concurrency(request_limit=request_limit))
+            role, url = book.take()
         return InferenceRoute(url=url, role=role)
 
     def deployment_storage_gb(self, model_id: str) -> float:
@@ -233,9 +244,10 @@ class Beta9Adapter:
         return burst_storage_gb(model_id)
 
     async def release_request(self, model_id: str, role: str) -> None:
-        book = self._routes.get(str(model_id))
-        if book is not None:
-            book.release(role)
+        with self._state_lock:
+            book = self._routes.get(str(model_id))
+            if book is not None:
+                book.release(role)
 
     async def check_persistent_instances(self, model_id: str, untrusted: bool = False) -> list[InstanceHealth]:
         book = await self._book(model_id)
@@ -320,8 +332,9 @@ class Beta9Adapter:
         )
 
     async def delete_function(self, model_id: str) -> dict[str, Any]:
-        self._urls.pop(str(model_id), None)
-        self._routes.pop(str(model_id), None)
+        with self._state_lock:
+            self._urls.pop(str(model_id), None)
+            self._routes.pop(str(model_id), None)
         return await asyncio.to_thread(beam_app.stop_inference_pod, model_id)
 
     async def delete_pod(
