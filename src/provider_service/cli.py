@@ -28,7 +28,9 @@ def require_token() -> None:
 
 
 def listen_address() -> tuple[str, int]:
-    host = (os.getenv("PROVIDER_SERVICE_HOST") or "127.0.0.1").strip()
+    # Bind every interface so the infra container can reach this host process.
+    # Loopback-only would accept callers on this machine and refuse Docker.
+    host = (os.getenv("PROVIDER_SERVICE_HOST") or "0.0.0.0").strip()
     port = int((os.getenv("PROVIDER_SERVICE_PORT") or "8091").strip())
     return host, port
 

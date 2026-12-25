@@ -113,6 +113,12 @@ def test_commands_dispatch_to_start_stop_and_restart(monkeypatch):
     assert seen == ["start", "stop", "restart", "serve", "serve"]
 
 
+def test_listen_address_defaults_to_all_interfaces(monkeypatch):
+    monkeypatch.delenv("PROVIDER_SERVICE_HOST", raising=False)
+    monkeypatch.delenv("PROVIDER_SERVICE_PORT", raising=False)
+    assert cli.listen_address() == ("0.0.0.0", 8091)
+
+
 def test_detach_uses_a_new_session_or_process_group():
     kwargs = cli._detach_kwargs()
     if subprocess.os.name == "nt":

@@ -25,7 +25,7 @@ provider-service start
 
 `provider-service run` and `python -m provider_service` run the service in the foreground.
 
-The listen address is `PROVIDER_SERVICE_HOST` and `PROVIDER_SERVICE_PORT` (default `127.0.0.1:8091`). Every `/v1` call must send `Authorization: Bearer <PROVIDER_SERVICE_TOKEN>`. `GET /health` does not.
+The listen address is `PROVIDER_SERVICE_HOST` and `PROVIDER_SERVICE_PORT` (default `0.0.0.0:8091`). The infra server runs in Docker and reaches this host process through `host.docker.internal`, so the service cannot bind loopback only. Every `/v1` call must send `Authorization: Bearer <PROVIDER_SERVICE_TOKEN>`. `GET /health` does not.
 
 Callers authenticate with the same `PROVIDER_SERVICE_TOKEN`. Provider credentials stay in this service's `.env`.
 
